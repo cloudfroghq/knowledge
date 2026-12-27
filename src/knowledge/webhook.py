@@ -574,7 +574,8 @@ def register_health_route(
             if hidden_root is not None:
                 # The tenant folders are not this public endpoint's to count.
                 tenant_files = [p for p in store.file_hashes() if p.startswith(f"{hidden_root}/")]
-                payload["indexed"] -= len(store.chunks(tenant_files))
+                for start in range(0, len(tenant_files), 500):
+                    payload["indexed"] -= len(store.chunks(tenant_files[start : start + 500]))
             payload["vector_backend"] = store.vector_backend
             payload["index_version"] = int(store.get_meta().get("index_version", SCHEMA_VERSION))
         except Exception:

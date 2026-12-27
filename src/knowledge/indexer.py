@@ -24,7 +24,7 @@ from knowledge.embeddings import CachedQueryEmbedder
 from knowledge.graph import RESOLVER_VERSION, LinkGraph, LinkIndex, extract_wikilinks, resolve_link
 from knowledge.ports import ChunkRecord, DocRecord, EmbeddingProvider, VaultSource, VaultSync, VectorStore
 from knowledge.stores import SCHEMA_VERSION, SQLiteStore
-from knowledge.vault_source import DirectoryVaultSource
+from knowledge.vault_source import DirectoryVaultSource, real_directory
 
 try:  # POSIX only; elsewhere two processes indexing one directory are not serialized.
     import fcntl
@@ -269,6 +269,19 @@ def _file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+#: One lock per index directory: a commit and a prune of the same index never overlap,
+#: whichever indexer instance does them.
+_commit_locks: dict[Path, threading.Lock] = {}
+
+
+def _holds(path: Path, digest: str) -> bool:
+    """Whether the file at ``path`` still has the content that hashed to ``digest``."""
+    try:
+        return _file_hash(path) == digest
+    except OSError:
+        return False
+
+
 def _rel(path: Path, vault: Path) -> str:
     """Vault-relative path with ``/`` separators: the key of every index entry."""
     return path.relative_to(vault).as_posix()
@@ -375,6 +388,7 @@ class VaultIndexer:
         # an index run loads it first so a rebuild never drops those weights.
         self._graph_loaded = False
         self._graph_path = state_dir / "link_graph.json"
+        self._commit_lock = _commit_locks.setdefault(state_dir, threading.Lock())
         self._index_meta_path = state_dir / "index_meta.json"
         self._keyword_index: KeywordIndex | None = None
         self._keyword_lock = threading.Lock()
@@ -468,28 +482,48 @@ class VaultIndexer:
         """Whether a stored index was built under older rules for which files it reads."""
         return self._store.count() > 0 and self._store.get_meta().get("source_rules") != SOURCE_RULES
 
-    def prune_to_disk(self, *, everything: bool = False) -> bool:
+    def _commit(self, batch: list[tuple[DocRecord, list[ChunkRecord], Any]]) -> None:
+        """Write ``batch``, leaving out of a tenant index whatever its folder no longer holds.
+
+        A run can outlive the folder it read: the folder is removed and its name
+        given to another one while the run is still embedding.
+        """
+        if not getattr(self.source, "pinned", False):
+            self._store.replace_files(batch)
+            return
+        with self._commit_lock:
+            vault = self.vault_path
+            intact = real_directory(vault)
+            self._store.replace_files(
+                [row for row in batch if intact and _holds(vault / row[0].file_path, row[0].file_hash)]
+            )
+
+    def prune_to_disk(self, *, other_folder: bool = False) -> bool:
         """Drop, without embedding anything, every document that no longer matches its file.
 
-        ``everything`` drops them all. When something is dropped the link graph
-        goes too and the next use indexes again. Returns whether it dropped.
+        When something is dropped, or ``other_folder`` says the index was built
+        from another directory and it does not hold exactly these files, the link
+        graph, the usage counts and the skip list go too and the next use
+        indexes again. Returns whether that happened.
         """
-        # A store nothing was written to may hold no tables yet.
-        if not self._store.count():
-            return False
-        stored = self._store.file_hashes()
-        current: dict[str, str] = {}
-        for path in [] if everything else self.source.markdown_files():
-            try:
-                current[_rel(path, self.vault_path)] = _file_hash(path)
-            except OSError:
-                continue
-        gone = [rel for rel, digest in stored.items() if current.get(rel) != digest]
-        if not gone:
-            return False
-        self._store.delete_files(gone)
-        self._store.set_meta({"source_rules": ""})
-        self._graph_path.unlink(missing_ok=True)
+        with self._commit_lock:
+            # A store nothing was written to may hold no tables yet.
+            stored = self._store.file_hashes() if self._store.count() else {}
+            current: dict[str, str] = {}
+            for path in self.source.markdown_files():
+                try:
+                    current[_rel(path, self.vault_path)] = _file_hash(path)
+                except OSError:
+                    continue
+            gone = [rel for rel, digest in stored.items() if current.get(rel) != digest]
+            if not gone and not (other_folder and current != stored):
+                return False
+            if gone:
+                self._store.delete_files(gone)
+            if stored:
+                self._store.set_meta({"source_rules": ""})
+            for side in (self._graph_path.name, "usage_stats.json", "skipped_files.json"):
+                (self._graph_path.parent / side).unlink(missing_ok=True)
         self._graph = LinkGraph()
         self._graph_loaded = False
         self._doc_ids = None
@@ -701,6 +735,10 @@ class VaultIndexer:
             for old_rel in removed:
                 log.info("Cleaned stale vault doc: %s", old_rel)
 
+        if getattr(self.source, "pinned", False) and not all(_holds(p, hashes[p]) for p in md_files):
+            # The folder changed under this run: its links are not saved and the next use indexes again.
+            self._graph_path.unlink(missing_ok=True)
+            return stats
         self._graph = graph
         graph.save(self._graph_path)
         self._write_index_meta(stats)
@@ -729,7 +767,7 @@ class VaultIndexer:
         fails the same way, since that error is not caught here either.
         """
         if not self.embedder.semantic:
-            self._store.replace_files([(doc, records, None) for doc, records in pending])
+            self._commit([(doc, records, None) for doc, records in pending])
             return
         texts = [record.text for _, records in pending for record in records]
         try:
@@ -744,7 +782,7 @@ class VaultIndexer:
         for doc, records in pending:
             batch.append((doc, records, vectors[start : start + len(records)]))
             start += len(records)
-        self._store.replace_files(batch)
+        self._commit(batch)
         log.info("Wrote %d documents (%d chunks)", len(pending), len(texts))
 
     def _write_one_by_one(self, doc: DocRecord, records: list[ChunkRecord], existing: dict[str, str]) -> None:
@@ -763,7 +801,7 @@ class VaultIndexer:
             if doc.file_path in existing:
                 self._store.delete_files([doc.file_path])
             return
-        self._store.replace_file(doc, records, vectors)
+        self._commit([(doc, records, vectors)])
 
     def _write_index_meta(self, stats: dict[str, int]) -> None:
         """Record when and how the index was built: in the store and in ``index_meta.json``.

@@ -23,7 +23,7 @@ from mcp.server.lowlevel.server import request_ctx
 from mcp.shared.context import RequestContext
 from starlette.requests import Request
 
-from knowledge import auth, errors, registry, server, settings, tokens, webhook
+from knowledge import auth, errors, indexer, registry, server, settings, tokens, webhook
 
 from test_tenant_isolation import (
     _ALL_FUNCTIONS,
@@ -432,3 +432,76 @@ def test_the_compose_resolver_nests_only_inside_a_tenant_root(tmp_path: Path) ->
     for roots in ({}, {"whole": "Other"}, {"acme": "Tenants"}):
         with pytest.raises(module.ResolveError):
             module._check_overlap(pair, roots)
+
+
+def test_a_run_that_outlives_its_folder_writes_nothing_of_it(clone: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    old = server.registry().get("acme").indexer
+    embed = old._embed
+
+    def _swap_while_embedding(texts: list[str]) -> list[list[float]]:
+        shutil.rmtree(clone / "Tenants/acme")
+        _write(clone / "Tenants/acme/Start.md", _note("Start", "one", "gateway fresh."))
+        # What the refresh does right after the pull; indexing waits for this run.
+        server._sync_children(server._base_registry(), "whole", remove=True)
+        return embed(texts)
+
+    monkeypatch.setattr(old, "_embed", _swap_while_embedding)
+    old.index(force=True, target="vault")
+
+    store = server.registry().get("acme").indexer.store
+    assert [body for _path, body in store.bodies() if "fresh" not in body] == []
+    server._refresh_children(server._base_registry(), "whole")
+    store = server.registry().get("acme").indexer.store
+    assert [(path, "fresh" in body) for path, body in store.bodies()] == [("Start.md", True)]
+
+
+def test_one_caller_cannot_evict_the_sessions_of_another() -> None:
+    sessions = auth._Sessions(idle_seconds=100.0, limit=2)
+    sessions.open("quiet", ("one", None), now=0.0)
+    for n, name in enumerate(("b", "c", "d")):
+        sessions.open(name, ("two", None), now=1.0 + n)
+
+    assert sessions.owner("quiet", now=5.0) == ("one", None)
+    assert sessions.owner("b", now=5.0) is None and sessions.owner("d", now=5.0) == ("two", None)
+
+
+def test_a_huge_expiry_beside_a_fractional_issue_date_resolves_to_nobody(clone: Path) -> None:
+    value = _sign("acme", exp=10**400, iat=time.time() - 0.5)
+
+    assert tokens.resolve(value, settings.current().issuers) is None
+
+
+def test_health_asks_the_store_for_tenant_chunks_in_batches(clone: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for n in range(620):
+        _write(clone / f"Tenants/acme/n{n}.md", _note(f"n{n}", "one", "gateway."))
+    store = server.registry().get("whole").indexer.store
+    server.registry().get("whole").indexer.index(target="vault")
+    chunks = store.chunks
+    sizes: list[int] = []
+
+    def _counted(paths: list[str]) -> Any:
+        sizes.append(len(paths))
+        return chunks(paths)
+
+    monkeypatch.setattr(store, "chunks", _counted)
+    with _serving() as base:
+        indexed = httpx.get(f"{base}/health").json()["indexed"]
+
+    assert max(sizes) <= 500 and indexed == len(chunks(["Handbook.md"]))
+
+
+def test_a_new_folder_identity_alone_costs_no_embedding(clone: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server.registry().get("acme").indexer.index(target="vault")
+    index_dir = server.registry().get("acme").spec.index_dir
+    _restart()
+    # What a reboot or a fresh clone leaves: the same files under another device and inode.
+    (index_dir / "folder_id").write_text("0:0", encoding="ascii")
+    (index_dir / "usage_stats.json").write_text("{}", encoding="utf-8")
+    written: list[int] = []
+    monkeypatch.setattr(indexer.VaultIndexer, "_write", lambda self, pending, existing: written.append(len(pending)))
+
+    rt = server.registry().get("acme")
+    server._ensure_indexed(rt)
+
+    assert written == [] and rt.indexer.store.count() > 0
+    assert (index_dir / "usage_stats.json").exists()

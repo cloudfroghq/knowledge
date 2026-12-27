@@ -25,7 +25,6 @@ import contextlib
 import json
 import logging
 import os
-import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -147,6 +146,8 @@ def build_runtime(
         embedder=embedder,
         state_dir=spec.index_dir,
     )
+    # Before the usage counts are read: an index of another folder loses them.
+    pruned = spec.parent is not None and _reconcile(spec, indexer)
     usage = UsageTracker(spec.index_dir / "usage_stats.json", flush_interval_s=USAGE_FLUSH_INTERVAL_S)
     runtime = VaultRuntime(
         spec=spec,
@@ -155,8 +156,8 @@ def build_runtime(
         memory=memory if memory is not None else NullMemoryClient(),
         judge=judge if judge is not None else NullJudge(),
     )
-    if spec.parent is not None:
-        reconcile(runtime)
+    if pruned:
+        runtime.index_state["ready"] = False
     return runtime
 
 
@@ -174,22 +175,28 @@ def _folder_changed(spec: VaultSpec) -> bool:
         return True
 
 
-def _drop_foreign_index(spec: VaultSpec) -> None:
-    """Delete an index that was not built from this folder, then note the folder it is for."""
+def _reconcile(spec: VaultSpec, indexer: VaultIndexer) -> bool:
+    """Drop from a tenant's index whatever its folder no longer holds, before it is served.
+
+    A new identity of the folder (a reboot, a fresh clone, or another folder
+    under the same name) costs no embedding: unchanged files keep their vectors.
+    """
     from knowledge import tenants
 
-    if _folder_changed(spec):
-        shutil.rmtree(spec.index_dir, ignore_errors=True)
-    spec.index_dir.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        (spec.index_dir / tenants.FOLDER_ID_FILE).write_text(
-            tenants.folder_id(spec.require_path()), encoding="ascii"
-        )
+    changed = _folder_changed(spec)
+    pruned = indexer.prune_to_disk(other_folder=changed)
+    if changed:
+        spec.index_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            (spec.index_dir / tenants.FOLDER_ID_FILE).write_text(
+                tenants.folder_id(spec.require_path()), encoding="ascii"
+            )
+    return pruned
 
 
 def reconcile(runtime: VaultRuntime) -> None:
-    """Drop from a tenant's index whatever its folder no longer holds, before it is served."""
-    if runtime.indexer.prune_to_disk():
+    """:func:`_reconcile` for an open runtime."""
+    if _reconcile(runtime.spec, runtime.indexer):
         runtime.index_state["ready"] = False
 
 
@@ -372,9 +379,6 @@ class VaultRegistry:
         with self._lock:
             runtime = self._runtimes.get(slug)
             if runtime is None:
-                if spec.parent is not None:
-                    # Before the store is opened: it may delete the index directory.
-                    _drop_foreign_index(spec)
                 runtime = self._build(spec)
                 self._runtimes[slug] = runtime
             self._used[slug] = time.monotonic()

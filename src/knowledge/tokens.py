@@ -64,6 +64,15 @@ def _verified(
     token: str, issuer: settings.IssuerSpec, pem: str
 ) -> tuple[principals.Principal, str] | None:
     try:
+        return _claimed(token, issuer, pem)
+    except Exception:  # hostile input: any claim that breaks the arithmetic is a refusal
+        return None
+
+
+def _claimed(
+    token: str, issuer: settings.IssuerSpec, pem: str
+) -> tuple[principals.Principal, str] | None:
+    try:
         claims = jwt.decode(
             token,
             public_key(pem),
@@ -73,7 +82,7 @@ def _verified(
             leeway=_LEEWAY_SECONDS,
             options={"require": ["exp", "iat", "aud", "iss"]},
         )
-    except Exception:  # an infinite or absurd date raises outside PyJWT's own errors
+    except jwt.PyJWTError:
         return None
     issued, expires, slug = claims.get("iat"), claims.get("exp"), claims.get("vault")
     if not isinstance(issued, (int, float)) or not isinstance(expires, (int, float)):

@@ -63,29 +63,37 @@ def _misconfigured(message: str) -> JSONResponse:
 
 #: Seconds without a request after which a session is forgotten, and the most kept.
 _SESSION_IDLE_S = 24 * 3600.0
-_SESSION_LIMIT = 10_000
+_SESSION_LIMIT = 1_000
 
 
 class _Sessions:
-    """Who owns each session id, forgotten when idle and bounded in number."""
+    """Who owns each session id, forgotten when idle.
+
+    ``limit`` bounds each owner (a caller and its vaults) on its own, so one
+    caller opening sessions only ever evicts its own oldest.
+    """
 
     def __init__(self, idle_seconds: float = _SESSION_IDLE_S, limit: int = _SESSION_LIMIT) -> None:
         self._idle = idle_seconds
         self._limit = limit
         # Least recently used first.
         self._entries: OrderedDict[str, tuple[_Owner, float]] = OrderedDict()
+        self._owned: dict[_Owner, OrderedDict[str, None]] = {}
 
     def _expire(self, now: float) -> None:
         while self._entries and now - next(iter(self._entries.values()))[1] > self._idle:
-            self._entries.popitem(last=False)
+            self.close(next(iter(self._entries)))
 
     def open(self, session_id: str, owner: _Owner, *, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
         self._expire(now)
         self._entries[session_id] = (owner, now)
         self._entries.move_to_end(session_id)
-        while len(self._entries) > self._limit:
-            self._entries.popitem(last=False)
+        owned = self._owned.setdefault(owner, OrderedDict())
+        owned[session_id] = None
+        owned.move_to_end(session_id)
+        while len(owned) > self._limit:
+            self.close(next(iter(owned)))
 
     def owner(self, session_id: str, *, now: float | None = None) -> _Owner | None:
         now = time.monotonic() if now is None else now
@@ -99,7 +107,13 @@ class _Sessions:
             self.open(session_id, entry[0])
 
     def close(self, session_id: str) -> None:
-        self._entries.pop(session_id, None)
+        entry = self._entries.pop(session_id, None)
+        if entry is None:
+            return
+        owned = self._owned[entry[0]]
+        owned.pop(session_id, None)
+        if not owned:
+            del self._owned[entry[0]]
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
