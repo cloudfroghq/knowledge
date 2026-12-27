@@ -20,6 +20,20 @@ Release dates come from the contract changelog and the release commit. Detail fo
 
 Contract unchanged at 2.0.0: every tool response is byte-identical (the frozen goldens and the tool inventory do not change).
 
+### Added
+
+- `bearers[].vaults` limits a bearer to the vaults it lists.
+- `tenant_root` serves each direct subfolder of a repository vault as a vault of its own, and `issuers` accepts short-lived Ed25519-signed read-only tokens for those folders. A deployment that sets neither behaves as before.
+
+### Security
+
+- Notes reached through a link that leaves the vault are no longer indexed or served.
+- MCP sessions are bound to the caller that opened them, forgotten after 24 idle hours and capped per caller.
+
+### Fixed
+
+- A dangling link or a directory named like a note no longer aborts an index run.
+
 ### Performance
 
 - Index builds write each embedding batch in one transaction and delete vectors by id, only for documents that had any: about 2.8× faster full builds at 5,000 documents (18.6 → 6.6 s on the reference VM), with an identical index.
