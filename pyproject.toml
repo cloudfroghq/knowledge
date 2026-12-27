@@ -11,6 +11,8 @@ dependencies = [
     "openai",
     "python-frontmatter",
     "python-dotenv",
+    # Signed tenant tokens (EdDSA). Already installed: mcp depends on it.
+    "pyjwt[crypto]>=2.10,<3",
     # vaults.yaml and each vault's vault.yaml.
     "pyyaml>=6,<7",
     # Vector search inside each vault's SQLite index (vec0, KNN with k = ?).

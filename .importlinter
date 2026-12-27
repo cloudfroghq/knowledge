@@ -56,10 +56,10 @@ layers =
     cli
     server
     auth | webhook | graph_targets | jira_sync
-    confluence_sync | review | gitsync | memory_http | memory_bridge | jira_client | flows | judges | contexts
+    confluence_sync | review | gitsync | memory_http | memory_bridge | jira_client | flows | judges | contexts | tokens
     registry
     indexer | vault_lint | rerank
-    embeddings | stores | vault_source | usage | graph | profiles | pointers | chunker | principals | extensions
+    embeddings | stores | vault_source | usage | graph | profiles | pointers | chunker | principals | extensions | tenants
     config
     settings
     ports | errors | repos | contract
@@ -87,6 +87,7 @@ source_modules =
     knowledge.vault_lint
     knowledge.rerank
     knowledge.registry
+    knowledge.tenants
 forbidden_modules =
     knowledge.repos
     knowledge.gitsync
@@ -101,6 +102,7 @@ forbidden_modules =
     knowledge.jira_sync
     knowledge.judges
     knowledge.contexts
+    knowledge.tokens
     knowledge.auth
     knowledge.server
     knowledge.cli
@@ -122,6 +124,7 @@ source_modules =
     knowledge.jira_sync
     knowledge.judges
     knowledge.contexts
+    knowledge.tokens
 forbidden_modules =
     knowledge.auth
     knowledge.server
@@ -150,6 +153,7 @@ source_modules =
     knowledge.vault_lint
     knowledge.rerank
     knowledge.registry
+    knowledge.tenants
 forbidden_modules =
     mcp
     starlette

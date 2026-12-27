@@ -96,6 +96,10 @@ def is_loopback_http_url(url: str) -> bool:
 
 #: Scope every authenticated HTTP caller needs to use the server at all.
 SCOPE_READ = "read"
+#: The longest life a signed tenant token may have.
+MAX_TOKEN_TTL_SECONDS = 600
+#: Directory, beside the vault indexes, that holds the indexes of tenant vaults.
+TENANTS_INDEX_DIR = "tenants"
 #: Scope the tools and routes that change the index or the vault require.
 SCOPE_ADMIN = "admin"
 BEARER_SCOPES: frozenset[str] = frozenset({SCOPE_READ, SCOPE_ADMIN})
@@ -401,6 +405,10 @@ class VaultSpec:
     #: ``index.exclude`` of the vault's own ``vault.yaml``: glob patterns for files that are not notes,
     #: which the review queue leaves out as ``vault-lint`` leaves them out of the frontmatter rules.
     index_exclude: tuple[str, ...] = ()
+    #: Folder of a repository vault whose subfolders are served as tenant vaults.
+    tenant_root: str | None = None
+    #: The vault a tenant vault was discovered in; ``None`` for a declared vault.
+    parent: str | None = None
 
     @property
     def skipped_log(self) -> Path:
@@ -441,6 +449,27 @@ def check_vault_dir(spec: VaultSpec) -> None:
 
 
 @dataclass(frozen=True)
+class IssuerKey:
+    """A public key of an issuer, named by the ``kid`` header of its tokens."""
+
+    kid: str
+    public_key_env: str
+    public_key: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True)
+class IssuerSpec:
+    """Who may sign tokens for the tenant vaults of one parent."""
+
+    id: str
+    issuer: str
+    audience: str
+    tenants_of: str
+    keys: tuple[IssuerKey, ...]
+    max_ttl_seconds: int = MAX_TOKEN_TTL_SECONDS
+
+
+@dataclass(frozen=True)
 class Settings:
     """Everything this process was configured with, as one immutable snapshot."""
 
@@ -461,6 +490,8 @@ class Settings:
     output: OutputSettings = field(default_factory=OutputSettings)
     #: ``bearers`` of ``vaults.yaml``; empty when it declares none (or there is no ``vaults.yaml``).
     bearers: tuple[BearerSpec, ...] = ()
+    #: ``issuers`` of ``vaults.yaml``: who may sign tenant tokens.
+    issuers: tuple[IssuerSpec, ...] = ()
     #: ``KNOWLEDGE_RERANK*`` of the environment: what the operator allows, over any vault.
     rerank_operator: RerankOperator = field(default_factory=RerankOperator)
 
@@ -552,6 +583,12 @@ class Settings:
 
         Names variables and bearer ids, never a token.
         """
+        unset = [key.public_key_env for issuer in self.issuers for key in issuer.keys if not key.public_key]
+        if unset:
+            raise errors.KnowledgeConfigError(
+                errors.E_SECRET_MISSING,
+                f"{self.vaults_file}: issuers need {', '.join(unset)}; export them or drop those keys",
+            )
         if self.bearers:
             missing = [b.token_env for b in self.bearers if not b.token]
             if missing:
@@ -571,7 +608,7 @@ class Settings:
                     )
                 seen[bearer.token] = bearer.id
             return
-        if not self.http.api_key and not self.http.admin_key:
+        if not self.http.api_key and not self.http.admin_key and not self.issuers:
             raise errors.KnowledgeConfigError(
                 errors.E_HTTP_API_KEY_MISSING,
                 "MCP_TRANSPORT=http requires MCP_API_KEY (or MCP_ADMIN_KEY, or bearers in "
@@ -677,10 +714,24 @@ def _knowledge_home(env: Mapping[str, str], data_dir: Path | None = None) -> tup
 # vaults.yaml and vault.yaml
 # ---------------------------------------------------------------------------
 
-_TOP_KEYS = frozenset({"version", "data_dir", "vaults", "bearers"})
+_TOP_KEYS = frozenset({"version", "data_dir", "vaults", "bearers", "issuers"})
+_ISSUER_KEYS = frozenset({"id", "issuer", "audience", "tenants_of", "keys", "scopes", "max_ttl_seconds"})
+_ISSUER_KEY_KEYS = frozenset({"kid", "public_key_env"})
 _BEARER_KEYS = frozenset({"id", "token_env", "scopes", "vaults"})
 _ENTRY_KEYS = frozenset(
-    {"slug", "path", "default", "repo", "deploy_key_env", "git", "webhook", "features", "memory", "embeddings"}
+    {
+        "slug",
+        "path",
+        "default",
+        "repo",
+        "deploy_key_env",
+        "git",
+        "webhook",
+        "features",
+        "memory",
+        "embeddings",
+        "tenant_root",
+    }
 )
 _GIT_KEYS = frozenset({"auto_pull", "branch"})
 _WEBHOOK_KEYS = frozenset({"secret_env"})
@@ -706,6 +757,7 @@ class _VaultsDocument:
     specs: tuple[VaultSpec, ...]
     warnings: tuple[str, ...]
     bearers: tuple[BearerSpec, ...] = ()
+    issuers: tuple[IssuerSpec, ...] = ()
 
 
 def _manifest_error(source: Path, where: str, why: str) -> errors.KnowledgeConfigError:
@@ -1680,8 +1732,91 @@ def _parse_entry(
         memory_hub=memory_hub,
         rerank=rerank,
         index_exclude=index_exclude_patterns(manifest),
+        tenant_root=_parse_tenant_root(raw, where, source, repo),
     )
     return spec, is_default, warnings
+
+
+def _parse_tenant_root(raw: Mapping[str, Any], where: str, source: Path, repo: str | None) -> str | None:
+    """``tenant_root``: a relative folder, without ``..``, of a vault that declares a ``repo``."""
+    value = _opt_str(raw, "tenant_root", where, source)
+    if value is None:
+        return None
+    parts = value.strip("/").split("/")
+    if value.startswith("/") or any(part in ("", ".", "..") or part.startswith(".") for part in parts):
+        raise _manifest_error(source, f"{where}.tenant_root", "must be a relative folder inside the vault")
+    if repo is None:
+        raise _manifest_error(source, f"{where}.tenant_root", "needs a repo: only a pull can change the folders")
+    return "/".join(parts)
+
+
+def _check_tenant_layout(specs: Sequence[VaultSpec], source: Path) -> None:
+    """Refuse a default vault that sits in a tenant folder, and the index name tenants use."""
+    default = next(spec for spec in specs if spec.is_default)
+    for spec in specs:
+        if spec.tenant_root is None or spec.path is None:
+            continue
+        if any(other.slug == TENANTS_INDEX_DIR for other in specs):
+            raise _manifest_error(source, "vaults", f"{TENANTS_INDEX_DIR!r} is reserved while tenant_root is used")
+        root = (spec.path / spec.tenant_root).resolve()
+        if default.path is not None and root in default.path.resolve().parents:
+            raise _manifest_error(
+                source, "vaults", f"{default.slug!r} is a tenant folder of {spec.slug!r}: it cannot be the default"
+            )
+
+
+def _parse_issuers(
+    raw: Any, source: Path, env: Mapping[str, str], specs: Sequence[VaultSpec]
+) -> tuple[IssuerSpec, ...]:
+    """The ``issuers`` list of a ``vaults.yaml``; empty when the key is absent."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not raw:
+        raise _manifest_error(source, "issuers", "must be a non-empty list")
+    parents = {spec.slug for spec in specs if spec.tenant_root is not None}
+    out: list[IssuerSpec] = []
+    ids: set[str] = set()
+    kids: set[str] = set()
+    for index, entry in enumerate(raw):
+        where = f"issuers[{index}]"
+        if not isinstance(entry, dict):
+            raise _manifest_error(source, where, "must be a mapping")
+        _expect_keys(entry, _ISSUER_KEYS, where, source)
+        issuer_id = entry.get("id")
+        if not isinstance(issuer_id, str) or not BEARER_ID_PATTERN.fullmatch(issuer_id) or issuer_id in ids:
+            raise _manifest_error(source, f"{where}.id", f"must be unique and match {BEARER_ID_PATTERN.pattern}")
+        ids.add(issuer_id)
+        issuer = _opt_str(entry, "issuer", where, source)
+        audience = _opt_str(entry, "audience", where, source)
+        tenants_of = _opt_str(entry, "tenants_of", where, source)
+        if issuer is None or audience is None or tenants_of is None:
+            raise _manifest_error(source, where, "needs issuer, audience and tenants_of")
+        if tenants_of not in parents:
+            raise _manifest_error(source, f"{where}.tenants_of", "must name a vault that declares tenant_root")
+        if entry.get("scopes", [SCOPE_READ]) != [SCOPE_READ]:
+            raise _manifest_error(source, f"{where}.scopes", "a signed token only reads: [read]")
+        ttl = entry.get("max_ttl_seconds", MAX_TOKEN_TTL_SECONDS)
+        if not isinstance(ttl, int) or isinstance(ttl, bool) or not 0 < ttl <= MAX_TOKEN_TTL_SECONDS:
+            raise _manifest_error(
+                source, f"{where}.max_ttl_seconds", f"must be between 1 and {MAX_TOKEN_TTL_SECONDS}"
+            )
+        keys_raw = entry.get("keys")
+        if not isinstance(keys_raw, list) or not 1 <= len(keys_raw) <= 2:
+            raise _manifest_error(source, f"{where}.keys", "must list one or two keys")
+        keys: list[IssuerKey] = []
+        for number, key in enumerate(keys_raw):
+            at = f"{where}.keys[{number}]"
+            if not isinstance(key, dict):
+                raise _manifest_error(source, at, "must be a mapping")
+            _expect_keys(key, _ISSUER_KEY_KEYS, at, source)
+            kid = _opt_str(key, "kid", at, source)
+            variable = _opt_env_name(key, "public_key_env", at, source)
+            if kid is None or variable is None or kid in kids:
+                raise _manifest_error(source, at, "needs a public_key_env and a kid that is unique in the file")
+            kids.add(kid)
+            keys.append(IssuerKey(kid, variable, _non_empty(env, variable)))
+        out.append(IssuerSpec(issuer_id, issuer, audience, tenants_of, tuple(keys), ttl))
+    return tuple(out)
 
 
 def _pin_scoped_vaults(
@@ -1854,7 +1989,11 @@ def _parse_vaults_document(path: Path, env: Mapping[str, str]) -> _VaultsDocumen
     bearers = _parse_bearers(doc.get("bearers"), path, env, tuple(spec.slug for spec in specs))
     specs, ignored = _pin_scoped_vaults(specs, entries, bearers, env)
     warnings.extend(ignored)
-    return _VaultsDocument(path=path, home=home, specs=specs, warnings=tuple(warnings), bearers=bearers)
+    _check_tenant_layout(specs, path)
+    issuers = _parse_issuers(doc.get("issuers"), path, env, specs)
+    return _VaultsDocument(
+        path=path, home=home, specs=specs, warnings=tuple(warnings), bearers=bearers, issuers=issuers
+    )
 
 
 def parse_vaults_file(
@@ -1975,9 +2114,11 @@ def load_settings(
     load_warnings: list[str] = []
     vaults: tuple[VaultSpec, ...]
     bearers: tuple[BearerSpec, ...] = ()
+    issuers: tuple[IssuerSpec, ...] = ()
     if vaults_file is not None:
         document = _parse_vaults_document(vaults_file, env)
         home, vaults, bearers = document.home, document.specs, document.bearers
+        issuers = document.issuers
         load_warnings.extend(document.warnings)
         ignored = _non_empty(env, "VAULT_PATH")
         default_path = next(spec for spec in vaults if spec.is_default).path
@@ -2022,6 +2163,7 @@ def load_settings(
         ),
         output=_output_settings(env),
         bearers=bearers,
+        issuers=issuers,
         rerank_operator=rerank_operator,
     )
 

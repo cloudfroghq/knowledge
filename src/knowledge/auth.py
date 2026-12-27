@@ -27,7 +27,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
-from knowledge import errors, principals
+from knowledge import errors, principals, settings
 
 log = logging.getLogger(__name__)
 
@@ -86,7 +86,8 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         except errors.KnowledgeConfigError as exc:
             log.error("Bearer configuration refused (%s). Refusing request to %s.", exc.code, path)
             return _misconfigured(exc.code)
-        if not table:
+        issuers = settings.current().issuers
+        if not table and not issuers:
             log.error(
                 "No bearer is configured but HTTP transport is active (MCP_API_KEY, MCP_ADMIN_KEY "
                 "or bearers). Refusing request to %s.",
@@ -99,15 +100,26 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             return _unauthorized()
 
         principal = table.resolve(provided)
+        tenant_of: str | None = None
+        if principal is None and issuers:
+            from knowledge import tokens
+
+            signed = tokens.resolve(provided, issuers)
+            if signed is not None:
+                principal, tenant_of = signed
         if principal is None:
             return _unauthorized()
 
+        request.state.knowledge_tenant_of = tenant_of
         request.state.knowledge_principal = principal.id
         request.state.knowledge_scopes = principal.scopes
         request.state.knowledge_vaults = principal.vaults
         log.debug("principal=%s path=%s", principal.id, path)
 
-        owner: _Owner = (principal.id, None if principal.vaults is None else frozenset(principal.vaults))
+        owner: _Owner = (
+            principal.id if tenant_of is None else f"token:{tenant_of}:{principal.id}",
+            None if principal.vaults is None else frozenset(principal.vaults),
+        )
         session_id = request.headers.get(_SESSION_HEADER)
         if session_id is not None and self._sessions.get(session_id) != owner:
             log.warning("principal=%s presented a session it did not open; refused", principal.id)

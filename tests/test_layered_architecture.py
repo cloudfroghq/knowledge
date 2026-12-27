@@ -88,7 +88,11 @@ _ALLOWED_DIRECT: dict[str, frozenset[str]] = {
     "knowledge.graph": frozenset(),
     "knowledge.usage": frozenset(),
     "knowledge.gitsync": frozenset({"knowledge.ports"}),
-    "knowledge.auth": frozenset({"knowledge.errors", "knowledge.principals"}),
+    "knowledge.auth": frozenset(
+        {"knowledge.errors", "knowledge.principals", "knowledge.settings", "knowledge.tokens"}
+    ),
+    "knowledge.tokens": frozenset({"knowledge.errors", "knowledge.principals", "knowledge.settings"}),
+    "knowledge.tenants": frozenset({"knowledge.settings"}),
     "knowledge.review": frozenset({"knowledge.config"}),
     "knowledge.confluence_sync": frozenset({"knowledge.config", "knowledge.errors", "knowledge.vault_source"}),
     "knowledge.indexer": frozenset(
@@ -118,6 +122,7 @@ _ALLOWED_DIRECT: dict[str, frozenset[str]] = {
             "knowledge.embeddings",
             "knowledge.stores",
             "knowledge.vault_source",
+            "knowledge.tenants",
         }
     ),
     "knowledge.graph_targets": frozenset({"knowledge.settings", "knowledge.repos"}),
@@ -166,6 +171,8 @@ _ALLOWED_DIRECT: dict[str, frozenset[str]] = {
     ),
     "knowledge.server": frozenset(
         {
+            "knowledge.tenants",
+            "knowledge.tokens",
             "knowledge.errors",
             "knowledge.settings",
             "knowledge.config",
@@ -323,6 +330,7 @@ _CORE = frozenset(
         "knowledge.vault_lint",
         "knowledge.rerank",
         "knowledge.registry",
+        "knowledge.tenants",
     }
 )
 _EXT = frozenset(
@@ -340,6 +348,7 @@ _EXT = frozenset(
         "knowledge.jira_sync",
         "knowledge.judges",
         "knowledge.contexts",
+        "knowledge.tokens",
     }
 )
 _HTTP = frozenset({"knowledge.auth", "knowledge.server", "knowledge.cli"})
@@ -404,10 +413,10 @@ _LAYERS: tuple[str, ...] = (
     "cli",
     "server",
     "auth | webhook | graph_targets | jira_sync",
-    "confluence_sync | review | gitsync | memory_http | memory_bridge | jira_client | flows | judges | contexts",
+    "confluence_sync | review | gitsync | memory_http | memory_bridge | jira_client | flows | judges | contexts | tokens",
     "registry",
     "indexer | vault_lint | rerank",
-    "embeddings | stores | vault_source | usage | graph | profiles | pointers | chunker | principals | extensions",
+    "embeddings | stores | vault_source | usage | graph | profiles | pointers | chunker | principals | extensions | tenants",
     "config",
     "settings",
     "ports | errors | repos | contract",

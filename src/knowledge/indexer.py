@@ -33,6 +33,11 @@ except ImportError:  # pragma: no cover - Windows
 
 log = logging.getLogger(__name__)
 
+#: Version of the rules for which files of a vault are read. Raise it when a
+#: file that was indexed stops counting: an index built under another one is
+#: brought up to date before it serves.
+SOURCE_RULES = "2"
+
 #: Chunks embedded per provider call.
 EMBED_BATCH = 32
 
@@ -459,6 +464,10 @@ class VaultIndexer:
             "chunker_version": self.chunk_plan.version,
         }
 
+    def stale_sources(self) -> bool:
+        """Whether a stored index was built under older rules for which files it reads."""
+        return self._store.count() > 0 and self._store.get_meta().get("source_rules") != SOURCE_RULES
+
     def stale_identity(self) -> dict[str, tuple[str | None, str]]:
         """Each identity field the stored index disagrees on: ``{field: (stored, current)}``.
 
@@ -732,6 +741,7 @@ class VaultIndexer:
                 "built_at": built_at,
                 "index_version": str(SCHEMA_VERSION),
                 "contract": contract.CONTRACT_VERSION,
+                "source_rules": SOURCE_RULES,
             }
         )
         payload = {

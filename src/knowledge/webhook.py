@@ -244,8 +244,12 @@ def _run_reindex_job(
     *,
     vault_sync: Callable[[], bool] | None = None,
     refresh: SerialRefresh | None = None,
+    after_refresh: Callable[[], None] | None = None,
 ) -> None:
     """Refresh the vault and run the reindex. Logs everything.
+
+    ``after_refresh`` runs after the index, under the same lock: a vault with
+    tenant folders picks up there the ones the pull added or removed.
 
     ``vault_sync`` refreshes the vault the indexer serves; without one the
     vault is indexed as it is on disk and no git command runs. ``refresh``
@@ -263,6 +267,8 @@ def _run_reindex_job(
                 log.info("[webhook] starting reindex (force=%s)", force_now)
                 stats = indexer.index(force=force_now, target="vault")
                 log.info("[webhook] reindex finished: %s", stats)
+                if after_refresh is not None:
+                    after_refresh()
             except Exception:
                 log.exception("[webhook] reindex failed")
 
@@ -278,9 +284,11 @@ async def _run_reindex_async(
     *,
     vault_sync: Callable[[], bool] | None = None,
     refresh: SerialRefresh | None = None,
+    after_refresh: Callable[[], None] | None = None,
 ) -> None:
     """Run the (sync) reindex job off the event loop."""
-    await asyncio.to_thread(_run_reindex_job, indexer, force, vault_sync=vault_sync, refresh=refresh)
+    extra = {} if after_refresh is None else {"after_refresh": after_refresh}
+    await asyncio.to_thread(_run_reindex_job, indexer, force, vault_sync=vault_sync, refresh=refresh, **extra)
 
 
 # ---------------------------------------------------------------------------
@@ -583,6 +591,7 @@ def register_reindex_route(
     branch: str | None = None,
     refresh_lock: threading.Lock | None = None,
     vault: str | None = None,
+    after_refresh: Callable[[], None] | None = None,
 ) -> None:
     """Register ``POST /webhook/reindex`` on the FastMCP server.
 
@@ -629,6 +638,7 @@ def register_reindex_route(
             vault_sync=vault_sync,
             branch=branch,
             refresh=refresh,
+            after_refresh=after_refresh,
         )
 
 
@@ -642,6 +652,7 @@ def _queue_reindex(
     vault_sync: Callable[[], bool] | None,
     branch: str | None,
     refresh: SerialRefresh,
+    after_refresh: Callable[[], None] | None = None,
 ) -> Response:
     """Answer an authenticated delivery: refuse a retired target, ignore a push elsewhere, or queue a run."""
     target = request.query_params.get("target", "vault")
@@ -701,7 +712,14 @@ def _queue_reindex(
             "force": force,
         },
         status_code=202,
-        background=BackgroundTask(_run_reindex_async, indexer, force, vault_sync=vault_sync, refresh=refresh),
+        background=BackgroundTask(
+            _run_reindex_async,
+            indexer,
+            force,
+            vault_sync=vault_sync,
+            refresh=refresh,
+            **({} if after_refresh is None else {"after_refresh": after_refresh}),
+        ),
     )
 
 
@@ -715,6 +733,7 @@ class VaultHook:
     vault_sync: Callable[[], bool]
     branch: str
     refresh_lock: threading.Lock
+    after_refresh: Callable[[], None] | None = None
 
 
 def register_vault_reindex_route(mcp: Any, hook_for: Callable[[str], VaultHook | None]) -> None:
@@ -760,4 +779,5 @@ def register_vault_reindex_route(mcp: Any, hook_for: Callable[[str], VaultHook |
             vault_sync=hook.vault_sync,
             branch=hook.branch,
             refresh=refresh,
+            after_refresh=hook.after_refresh,
         )

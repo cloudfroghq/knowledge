@@ -140,6 +140,30 @@ A third party's vault must not be the default vault, and its `memory.project` an
 
 Rollback: remove `KNOWLEDGE_VAULTS_YAML`. An older image rejects `vaults:` in a bearer, so roll both back together.
 
+### Tenant folders and signed tokens
+
+A repository vault can serve each subfolder as a tenant vault, and an issuer can sign short tokens for them (ADR-052):
+
+```yaml
+vaults:
+  - slug: notes
+    path: /data/vaults/notes
+    repo: git@example.com:acme/notes.git
+    default: true
+    tenant_root: Tenants        # Tenants/acme is the vault "acme"
+issuers:
+  - id: saas
+    issuer: acme-saas           # claim iss
+    audience: knowledge         # claim aud
+    tenants_of: notes
+    keys:                       # one or two, chosen by the kid header
+      - kid: k1
+        public_key_env: ISSUER_PUBLIC_K1
+    max_ttl_seconds: 600
+```
+
+The token is an `EdDSA` JWT with `iss`, `aud`, `iat`, `exp` and `vault` (one slug). The public key is PEM; a single-line value may use `\n` for line breaks. To rotate, add the second key, move the signer to it, then remove the first. A new folder is served after the webhook pulls it, without a restart.
+
 ## 6. Threshold gate before the cutover
 
 The image ships no `config.json`. The `get_stale_docs` thresholds (`review.thresholds_days`) come, in this order, from `vault.yaml` at the vault root, from a file pointed to by `KNOWLEDGE_CONFIG_JSON`, or from the built-in values, with `W_REVIEW_THRESHOLDS_FALLBACK` in the startup log.

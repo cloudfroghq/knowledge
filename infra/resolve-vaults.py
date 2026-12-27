@@ -133,13 +133,21 @@ def _anchored(path: str, base: Path) -> str:
     return str(candidate if candidate.is_absolute() else base / candidate)
 
 
-def _check_overlap(vaults: list[tuple[str, str]]) -> None:
-    """Refuse two vaults whose directories are the same, or one inside the other, once symlinks and ``..`` are gone."""
+def _check_overlap(vaults: list[tuple[str, str]], tenant_roots: Mapping[str, str]) -> None:
+    """Refuse two vaults whose directories are the same, or one inside the other, once symlinks and ``..`` are gone.
+
+    The one exception: a vault inside the ``tenant_root`` of the vault around it.
+    """
     real = [(slug, path, os.path.realpath(path).rstrip(os.sep) or os.sep) for slug, path in vaults]
     for index, (slug, path, resolved) in enumerate(real):
         for other_slug, other_path, other in real[index + 1 :]:
             inside = resolved.startswith(other + os.sep) or other.startswith(resolved + os.sep)
-            if resolved == other or inside:
+            tenant_folder = any(
+                outer in tenant_roots
+                and child.startswith(os.path.join(parent, tenant_roots[outer].strip("/"), ""))
+                for outer, parent, child in ((slug, resolved, other), (other_slug, other, resolved))
+            )
+            if resolved == other or (inside and not tenant_folder):
                 raise ResolveError(
                     "E_VAULTS_PATH_OVERLAP",
                     f"{slug} ({path}) and {other_slug} ({other_path}) overlap: a vault never shares its "
@@ -226,7 +234,14 @@ def resolve(
             plan.append(GitVault(slug, repo, branch, path, _pick_key(slug, repo, declared, env)))
         resolved.append(out)
 
-    _check_overlap([(str(entry["slug"]), str(entry["path"])) for entry in resolved])
+    _check_overlap(
+        [(str(entry["slug"]), str(entry["path"])) for entry in resolved],
+        {
+            str(entry["slug"]): str(entry["tenant_root"])
+            for entry in resolved
+            if entry.get("repo") is not None and isinstance(entry.get("tenant_root"), str)
+        },
+    )
     return {**document, "vaults": resolved}, plan
 
 

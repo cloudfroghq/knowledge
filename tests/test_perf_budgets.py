@@ -167,7 +167,8 @@ def test_first_index_work_per_document(index_lifecycle: dict[str, Work]) -> None
     work = index_lifecycle["first"]
 
     assert len(work.sql.statements) <= statements(929)
-    assert work.sql.writes <= 676
+    # One meta row more than the documents and chunks need: the version of the file rules.
+    assert work.sql.writes <= 677
     # 1.3: one transaction per embedding batch (142 chunks in batches of 32 or more), not one per document.
     assert work.sql.commits <= 5
     # 1.3: a new document has no vectors to delete, so no DELETE reaches the vec0 table at all.
