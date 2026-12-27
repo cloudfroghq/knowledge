@@ -207,7 +207,7 @@ Configuration errors print `<code>: <message>` on stderr, without a traceback, a
 
 ## Run it for a team
 
-Deploy the server once and give each person a bearer. Over HTTP it refuses to start without one; `read` bearers use it and `admin` bearers can also reindex. `infra/compose.yml` is the generic Compose file for every instance, and the push webhook keeps each vault's clone and index current. Start with [`docs/runbooks/serve-multiple-vaults.md`](https://github.com/cloudfroghq/knowledge/blob/main/docs/runbooks/serve-multiple-vaults.md) and [`docs/operations.md`](https://github.com/cloudfroghq/knowledge/blob/main/docs/operations.md); people who query a deployment read [`docs/team-usage.md`](https://github.com/cloudfroghq/knowledge/blob/main/docs/team-usage.md).
+Deploy the server once and give each person a bearer. Over HTTP it refuses to start without one; `read` bearers use it and `admin` bearers can also reindex. `infra/compose.yml` is the generic Compose file for every instance, and the push webhook keeps each vault's clone and index current. One repository can also serve many tenants, a folder each (`tenant_root`), opened by short-lived signed tokens (`issuers`): see [`docs/configuration.md`](https://github.com/cloudfroghq/knowledge/blob/main/docs/configuration.md#tenant-folders-and-signed-tokens). Start with [`docs/runbooks/serve-multiple-vaults.md`](https://github.com/cloudfroghq/knowledge/blob/main/docs/runbooks/serve-multiple-vaults.md) and [`docs/operations.md`](https://github.com/cloudfroghq/knowledge/blob/main/docs/operations.md); people who query a deployment read [`docs/team-usage.md`](https://github.com/cloudfroghq/knowledge/blob/main/docs/team-usage.md).
 
 ## Stability and the tool contract
 

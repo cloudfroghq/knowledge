@@ -65,7 +65,7 @@ vaults:
 # stdio the whole block is ignored (W_BEARERS_IGNORED_STDIO).
 # An entry may add `vaults: [slug, ...]` to see only those vaults; without it
 # the entry sees every vault. The first slug is its default when it cannot see
-# the server's (docs/runbooks/servir-varios-vaults.md).
+# the server's (docs/runbooks/serve-multiple-vaults.md).
 #
 # bearers:
 #   - id: ana
