@@ -24,6 +24,10 @@ Two routes are registered on the FastMCP server, each by its own function:
                                a known bearer without it gets 403 with
                                ``E_SCOPE_REQUIRED``.
 
+``POST /webhook/reindex`` refreshes the default vault. When a git vault sets
+``webhook.secret_env`` in ``vaults.yaml``, ``POST /webhook/reindex/<slug>``
+refreshes that vault, verified with its own secret.
+
 A signed delivery that moves a ref other than the served branch (``git.branch``
 in ``vaults.yaml``, ``VAULT_BRANCH`` for a ``VAULT_PATH`` deployment), or that
 deletes a ref, is answered 200 with ``"status": "ignored"`` and runs nothing:
@@ -50,10 +54,12 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import secrets
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -81,7 +87,7 @@ log = logging.getLogger(__name__)
 SIGNATURE_HEADERS: tuple[str, ...] = ("x-hub-signature-256", "x-hub-signature")
 
 
-def _verify_hmac_signature(body: bytes, header: str | None) -> bool:
+def _verify_hmac_signature(body: bytes, header: str | None, secret: str | None = None) -> bool:
     """Validate a webhook HMAC header against the raw body.
 
     Only a ``sha256=<hex>`` digest is accepted, under either header name of
@@ -93,12 +99,14 @@ def _verify_hmac_signature(body: bytes, header: str | None) -> bool:
     """
     if not header or not header.startswith("sha256="):
         return False
-    if not config.MCP_WEBHOOK_SECRET:
+    # ``None`` is the server's own secret; an empty one never matches.
+    key = config.MCP_WEBHOOK_SECRET if secret is None else secret
+    if not key:
         return False
 
     sent_hex = header[len("sha256=") :].strip()
     expected_hex = hmac.new(
-        config.MCP_WEBHOOK_SECRET.encode("utf-8"),
+        key.encode("utf-8"),
         body,
         hashlib.sha256,
     ).hexdigest()
@@ -574,8 +582,12 @@ def register_reindex_route(
     vault_sync: Callable[[], bool] | None = None,
     branch: str | None = None,
     refresh_lock: threading.Lock | None = None,
+    vault: str | None = None,
 ) -> None:
     """Register ``POST /webhook/reindex`` on the FastMCP server.
+
+    ``vault`` is the slug ``indexer`` serves: a manual bearer restricted to
+    other vaults gets 403, as does any restricted one when it is not given.
 
     ``vault_sync`` refreshes the vault ``indexer`` serves before each run;
     without it a reindex runs no git command. ``branch`` is the branch that
@@ -602,66 +614,150 @@ def register_reindex_route(
                     {"error": f"{errors.E_SCOPE_REQUIRED}: /webhook/reindex requires the admin scope"},
                     status_code=403,
                 )
-        manual_ok = principal is not None
-
-        target = request.query_params.get("target", "vault")
-        if target != "vault":
-            # ADR-039 retired code indexing: "code" and "all" used to fall back
-            # to "vault" silently, which made a request for a target this
-            # server can no longer honor look like a completed run. An
-            # explicit rejection is the honest answer.
-            return JSONResponse(
-                {
-                    "error": (
-                        f"target {target!r} is retired (ADR-039) — code indexing was "
-                        "removed; only 'vault' is supported. Use graphify to build or "
-                        "update a code graph instead."
-                    )
-                },
-                status_code=400,
-            )
-
-        if signature_ok and branch is not None:
-            # A manual bearer is a person asking for a run; only a signed
-            # delivery is a push whose ref can make it pointless.
-            ignored = ignored_push(body, branch)
-            if ignored is not None:
-                reason, ref = ignored
-                log.info("[webhook] delivery ignored: %s (ref=%r, served branch=%r)", reason, ref, branch)
+            if principal.vaults is not None and (vault is None or not principal.sees(vault)):
+                log.warning("[webhook] principal=%s cannot see the served vault; reindex refused", principal.id)
                 return JSONResponse(
-                    {
-                        "status": "ignored",
-                        "mode": "signature",
-                        "reason": reason,
-                        "ref": ref,
-                        "branch": branch,
-                        "target": target,
-                    },
-                    status_code=200,
+                    {"error": f"{errors.E_SCOPE_REQUIRED}: this bearer cannot use /webhook/reindex"},
+                    status_code=403,
                 )
-
-        mode = "signature" if signature_ok else "manual"
-        force = force_requested(
-            request.query_params.get("force"), manual_auth=manual_ok and not signature_ok
-        )
-        queued_at = datetime.now(timezone.utc).isoformat()
-        log.info(
-            "[webhook] reindex queued via %s auth at %s (principal=%s, target=%s, force=%s)",
-            mode,
-            queued_at,
-            principal.id if principal is not None else "-",
-            target,
-            force,
+        return _queue_reindex(
+            request,
+            body,
+            signature_ok=signature_ok,
+            principal=principal,
+            indexer=indexer,
+            vault_sync=vault_sync,
+            branch=branch,
+            refresh=refresh,
         )
 
+
+def _queue_reindex(
+    request: Request,
+    body: bytes,
+    *,
+    signature_ok: bool,
+    principal: principals.Principal | None,
+    indexer: Any,
+    vault_sync: Callable[[], bool] | None,
+    branch: str | None,
+    refresh: SerialRefresh,
+) -> Response:
+    """Answer an authenticated delivery: refuse a retired target, ignore a push elsewhere, or queue a run."""
+    target = request.query_params.get("target", "vault")
+    if target != "vault":
+        # ADR-039 retired code indexing: "code" and "all" used to fall back
+        # to "vault" silently, which made a request for a target this
+        # server can no longer honor look like a completed run. An
+        # explicit rejection is the honest answer.
         return JSONResponse(
             {
-                "status": "accepted",
-                "mode": mode,
-                "queued_at": queued_at,
-                "target": target,
-                "force": force,
+                "error": (
+                    f"target {target!r} is retired (ADR-039) — code indexing was "
+                    "removed; only 'vault' is supported. Use graphify to build or "
+                    "update a code graph instead."
+                )
             },
-            status_code=202,
-            background=BackgroundTask(_run_reindex_async, indexer, force, vault_sync=vault_sync, refresh=refresh),
+            status_code=400,
+        )
+
+    if signature_ok and branch is not None:
+        # A manual bearer is a person asking for a run; only a signed
+        # delivery is a push whose ref can make it pointless.
+        ignored = ignored_push(body, branch)
+        if ignored is not None:
+            reason, ref = ignored
+            log.info("[webhook] delivery ignored: %s (ref=%r, served branch=%r)", reason, ref, branch)
+            return JSONResponse(
+                {
+                    "status": "ignored",
+                    "mode": "signature",
+                    "reason": reason,
+                    "ref": ref,
+                    "branch": branch,
+                    "target": target,
+                },
+                status_code=200,
+            )
+
+    mode = "signature" if signature_ok else "manual"
+    force = force_requested(request.query_params.get("force"), manual_auth=principal is not None)
+    queued_at = datetime.now(timezone.utc).isoformat()
+    log.info(
+        "[webhook] reindex queued via %s auth at %s (principal=%s, target=%s, force=%s)",
+        mode,
+        queued_at,
+        principal.id if principal is not None else "-",
+        target,
+        force,
+    )
+
+    return JSONResponse(
+        {
+            "status": "accepted",
+            "mode": mode,
+            "queued_at": queued_at,
+            "target": target,
+            "force": force,
+        },
+        status_code=202,
+        background=BackgroundTask(_run_reindex_async, indexer, force, vault_sync=vault_sync, refresh=refresh),
+    )
+
+
+@dataclass(frozen=True)
+class VaultHook:
+    """What ``POST /webhook/reindex/<slug>`` needs of one git vault."""
+
+    #: The vault's ``webhook.secret_env``; unset or empty accepts no signature.
+    env_name: str
+    indexer: Any
+    vault_sync: Callable[[], bool]
+    branch: str
+    refresh_lock: threading.Lock
+
+
+def register_vault_reindex_route(mcp: Any, hook_for: Callable[[str], VaultHook | None]) -> None:
+    """Register ``POST /webhook/reindex/{slug}``: one push webhook per git vault.
+
+    A delivery is signed with that vault's own secret. A manual bearer needs
+    ``admin`` and must see the vault. ``hook_for`` answers ``None`` for a slug
+    that is unknown or has no repository, and the caller cannot tell that from
+    a bad signature or a vault it may not see.
+    """
+    refreshes: dict[str, SerialRefresh] = {}
+
+    @mcp.custom_route("/webhook/reindex/{slug}", methods=["POST"])
+    async def webhook_reindex_vault(request: Request) -> Response:
+        slug = request.path_params["slug"]
+        body = await request.body()
+        hook = hook_for(slug)
+
+        key = os.environ.get(hook.env_name, "").strip() if hook is not None and hook.env_name else ""
+        signature_ok = any(
+            _verify_hmac_signature(body, request.headers.get(name), key) for name in SIGNATURE_HEADERS
+        )
+        principal = None if signature_ok else _manual_principal(request.headers.get("authorization"))
+        if not signature_ok:
+            if principal is None:
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            if hook is None or not principal.allows(principals.ADMIN) or not principal.sees(slug):
+                log.warning("[webhook] principal=%s may not reindex that vault", principal.id)
+                return JSONResponse(
+                    {"error": f"{errors.E_SCOPE_REQUIRED}: this bearer cannot use this webhook"},
+                    status_code=403,
+                )
+        assert hook is not None
+        refresh = refreshes.get(slug)
+        if refresh is None:
+            refresh = refreshes[slug] = SerialRefresh(hook.refresh_lock)
+        return _queue_reindex(
+            request,
+            body,
+            signature_ok=signature_ok,
+            principal=principal,
+            indexer=hook.indexer,
+            vault_sync=hook.vault_sync,
+            branch=hook.branch,
+            refresh=refresh,
         )

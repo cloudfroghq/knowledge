@@ -20,8 +20,15 @@ from pathlib import Path
 from typing import Any
 
 from knowledge import errors
+from knowledge.vault_source import stays_inside
 
 log = logging.getLogger(__name__)
+
+
+def _notes(vault: Path) -> list[Path]:
+    """The Markdown files of ``vault``, leaving out links that resolve outside it."""
+    root = vault.resolve()
+    return [md for md in vault.rglob("*.md") if stays_inside(md, root)]
 
 
 def extract_flow_steps(content: str) -> list[str]:
@@ -41,7 +48,7 @@ def extract_flow_steps(content: str) -> list[str]:
 def _flow_file(vault: Path, memory_folder: str, provider: str) -> Path | None:
     """The first flow document of ``provider`` in ``vault``, outside the memory folder; ``None`` without one."""
     pattern = re.compile(rf"flow\s*-?\s*{re.escape(provider)}", re.IGNORECASE)
-    for md in vault.rglob("*.md"):
+    for md in _notes(vault):
         # Consolidated memories may mention flows by name — never treat them as flow docs.
         if md.relative_to(vault).parts[0] == memory_folder:
             continue
@@ -76,7 +83,7 @@ def get_flow(vault_path: Path, memory_folder: str, provider: str) -> dict[str, A
 
     # Append shared Successful Login Flow if it exists
     shared_steps: list[str] = []
-    for md in vault.rglob("*.md"):
+    for md in _notes(vault):
         if md.relative_to(vault).parts[0] == memory_folder:
             continue
         if "successful login" in md.stem.lower():

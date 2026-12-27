@@ -172,13 +172,16 @@ class BearerSpec:
     """One entry of ``bearers`` in ``vaults.yaml``: who a token belongs to and what it may do.
 
     ``token_env`` names the variable the token comes from; ``token`` is its
-    value at load time, empty when the variable is unset.
+    value at load time, empty when the variable is unset. ``vaults`` is the
+    allow list of slugs the caller may see, in declaration order; ``None``
+    means every vault.
     """
 
     id: str
     token_env: str
     scopes: frozenset[str]
     token: str = field(default="", repr=False)
+    vaults: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -675,7 +678,7 @@ def _knowledge_home(env: Mapping[str, str], data_dir: Path | None = None) -> tup
 # ---------------------------------------------------------------------------
 
 _TOP_KEYS = frozenset({"version", "data_dir", "vaults", "bearers"})
-_BEARER_KEYS = frozenset({"id", "token_env", "scopes"})
+_BEARER_KEYS = frozenset({"id", "token_env", "scopes", "vaults"})
 _ENTRY_KEYS = frozenset(
     {"slug", "path", "default", "repo", "deploy_key_env", "git", "webhook", "features", "memory", "embeddings"}
 )
@@ -1681,13 +1684,78 @@ def _parse_entry(
     return spec, is_default, warnings
 
 
-def _parse_bearers(raw: Any, source: Path, env: Mapping[str, str]) -> tuple[BearerSpec, ...]:
+def _pin_scoped_vaults(
+    specs: tuple[VaultSpec, ...],
+    entries: Sequence[Mapping[str, Any]],
+    bearers: Sequence[BearerSpec],
+    env: Mapping[str, str],
+) -> tuple[tuple[VaultSpec, ...], list[str]]:
+    """Take from ``vaults.yaml`` alone what a vault a limited bearer reads must not choose for itself.
+
+    Whoever writes such a vault writes its ``vault.yaml``, so its
+    ``memory.project`` and ``embedding.key_env`` count only when the entry in
+    ``vaults.yaml`` pins them: otherwise it has no memory project and embeds
+    with the default key variable, and a warning says so. The vault is not
+    refused, so what its writer commits cannot stop the server.
+    """
+    scoped = {slug for bearer in bearers for slug in bearer.vaults or ()}
+    out: list[VaultSpec] = []
+    warnings: list[str] = []
+    for spec, entry in zip(specs, entries, strict=True):
+        if spec.slug in scoped:
+            ignored: list[str] = []
+            if spec.memory_project and not (entry.get("memory") or {}).get("project"):
+                spec = replace(spec, memory_project=None)
+                ignored.append("memory.project")
+            default_key = EmbeddingSettings.key_env
+            if spec.embeddings.key_env != default_key and not (entry.get("embeddings") or {}).get("key_env"):
+                spec = replace(
+                    spec,
+                    embeddings=replace(spec.embeddings, key_env=default_key, api_key=env.get(default_key, "")),
+                )
+                ignored.append("embedding.key_env")
+            if ignored:
+                warnings.append(
+                    f"{errors.W_VAULT_MANIFEST_IGNORED}: {spec.slug}: a bearer limited by vaults reads this "
+                    f"vault, so {', '.join(ignored)} of its {VAULT_MANIFEST_NAME} are ignored; "
+                    "pin them in vaults.yaml"
+                )
+        out.append(spec)
+    return tuple(out), warnings
+
+
+def _parse_bearer_vaults(
+    entry: Mapping[str, Any], where: str, source: Path, slugs: tuple[str, ...]
+) -> tuple[str, ...] | None:
+    """The ``vaults`` allow list of one bearer; ``None`` only when the key is absent.
+
+    A key that is present never widens access: an empty or malformed list, a
+    duplicate or a slug that is not registered stops the load.
+    """
+    if "vaults" not in entry:
+        return None
+    raw = entry["vaults"]
+    where = f"{where}.vaults"
+    if not isinstance(raw, list) or not raw or not all(isinstance(x, str) for x in raw):
+        raise _manifest_error(source, where, "must be a non-empty list of vault slugs; drop it for every vault")
+    if len(set(raw)) != len(raw):
+        raise _manifest_error(source, where, "names a vault twice")
+    unknown = [slug for slug in raw if slug not in slugs]
+    if unknown:
+        raise _manifest_error(source, where, f"names {unknown[0]!r}, which is not registered under vaults")
+    return tuple(raw)
+
+
+def _parse_bearers(
+    raw: Any, source: Path, env: Mapping[str, str], slugs: tuple[str, ...]
+) -> tuple[BearerSpec, ...]:
     """The ``bearers`` list of a ``vaults.yaml``; empty when the key is absent.
 
-    Each entry is ``{id, token_env, scopes}``: ``scopes`` is a subset of
-    ``read`` and ``admin`` (``read`` when omitted), and ``admin`` requires
-    ``read``. The token is read from ``token_env`` here; whether it is set is
-    for :meth:`Settings.validate` to decide, since only HTTP needs it.
+    Each entry is ``{id, token_env, scopes, vaults}``: ``scopes`` is a subset
+    of ``read`` and ``admin`` (``read`` when omitted), ``admin`` requires
+    ``read``, and ``vaults`` limits the entry to some of ``slugs``. The token is
+    read from ``token_env`` here; whether it is set is for
+    :meth:`Settings.validate` to decide, since only HTTP needs it.
     """
     if raw is None:
         return ()
@@ -1719,7 +1787,15 @@ def _parse_bearers(raw: Any, source: Path, env: Mapping[str, str]) -> tuple[Bear
             raise _manifest_error(source, f"{where}.scopes", f"names unknown scope {unknown[0]!r}; known: {known}")
         if SCOPE_ADMIN in scopes and SCOPE_READ not in scopes:
             raise _manifest_error(source, f"{where}.scopes", "must include read when it includes admin")
-        out.append(BearerSpec(id=bearer_id, token_env=token_env, scopes=scopes, token=_non_empty(env, token_env)))
+        out.append(
+            BearerSpec(
+                id=bearer_id,
+                token_env=token_env,
+                scopes=scopes,
+                token=_non_empty(env, token_env),
+                vaults=_parse_bearer_vaults(entry, where, source, slugs),
+            )
+        )
     return tuple(out)
 
 
@@ -1775,7 +1851,9 @@ def _parse_vaults_document(path: Path, env: Mapping[str, str]) -> _VaultsDocumen
     specs = tuple(replace(spec, is_default=spec.slug == default_slug) for spec, _ in parsed)
     for spec in specs:
         _check_binding(spec)
-    bearers = _parse_bearers(doc.get("bearers"), path, env)
+    bearers = _parse_bearers(doc.get("bearers"), path, env, tuple(spec.slug for spec in specs))
+    specs, ignored = _pin_scoped_vaults(specs, entries, bearers, env)
+    warnings.extend(ignored)
     return _VaultsDocument(path=path, home=home, specs=specs, warnings=tuple(warnings), bearers=bearers)
 
 

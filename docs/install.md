@@ -123,6 +123,7 @@ Each bearer of an HTTP deployment has scopes: `read` uses the server and `admin`
 | `MCP_API_KEY` | Without `MCP_ADMIN_KEY`, it has `read` and `admin`, as in 1.2.0. With it, only `read`. |
 | `MCP_ADMIN_KEY` | Bearer with `read` and `admin`. It must differ from `MCP_API_KEY` (if they coincide, startup exits with `E_MANIFEST_INVALID`). |
 | `bearers` in `vaults.yaml` | One bearer per person (`id`, `token_env`, `scopes`); it replaces `MCP_API_KEY` and `MCP_ADMIN_KEY`: with `bearers` declared, those two variables are ignored. See [`runbooks/serve-multiple-vaults.md`](runbooks/serve-multiple-vaults.md), section 5. |
+| `bearers[].vaults` | Optional list of slugs: the bearer sees only those vaults. Without it, it sees all of them (ADR-051). |
 
 The bearer you put in `Configure` of `knowledge-remote` (or in `claude mcp add … -H 'Authorization: Bearer <bearer>'`) is read-only unless whoever administers the deployment gives you one with `admin`. `cloudfrog-knowledge doctor` shows the server's `auth` block: ids, scopes and variable names, never a token.
 

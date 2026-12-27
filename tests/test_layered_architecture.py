@@ -81,7 +81,7 @@ _ALLOWED_DIRECT: dict[str, frozenset[str]] = {
     "knowledge.profiles": frozenset({"knowledge.errors", "knowledge.contract"}),
     "knowledge.extensions": frozenset({"knowledge.settings", "knowledge.contract"}),
     "knowledge.principals": frozenset({"knowledge.config", "knowledge.errors", "knowledge.settings"}),
-    "knowledge.flows": frozenset({"knowledge.errors"}),
+    "knowledge.flows": frozenset({"knowledge.errors", "knowledge.vault_source"}),
     "knowledge.pointers": frozenset(),
     "knowledge.chunker": frozenset(),
     "knowledge.config": frozenset({"knowledge.settings"}),
@@ -90,7 +90,7 @@ _ALLOWED_DIRECT: dict[str, frozenset[str]] = {
     "knowledge.gitsync": frozenset({"knowledge.ports"}),
     "knowledge.auth": frozenset({"knowledge.errors", "knowledge.principals"}),
     "knowledge.review": frozenset({"knowledge.config"}),
-    "knowledge.confluence_sync": frozenset({"knowledge.config", "knowledge.errors"}),
+    "knowledge.confluence_sync": frozenset({"knowledge.config", "knowledge.errors", "knowledge.vault_source"}),
     "knowledge.indexer": frozenset(
         {
             "knowledge.errors",
@@ -122,7 +122,9 @@ _ALLOWED_DIRECT: dict[str, frozenset[str]] = {
     ),
     "knowledge.graph_targets": frozenset({"knowledge.settings", "knowledge.repos"}),
     "knowledge.contexts": frozenset({"knowledge.errors", "knowledge.repos"}),
-    "knowledge.vault_lint": frozenset({"knowledge.errors", "knowledge.graph", "knowledge.settings"}),
+    "knowledge.vault_lint": frozenset(
+        {"knowledge.errors", "knowledge.graph", "knowledge.settings", "knowledge.vault_source"}
+    ),
     "knowledge.cli": frozenset(
         {
             "knowledge.server",

@@ -553,8 +553,11 @@ def _runbook_findings(rel: str, meta: dict[str, Any], services: tuple[str, froze
 # ---------------------------------------------------------------------------
 
 
-def lint(root: Path, *, rules: str = RULES_1_2) -> LintReport:
+def lint(root: Path, *, rules: str = RULES_1_2, contained: bool = False) -> LintReport:
     """Lint the vault at ``root`` without writing anything.
+
+    ``contained`` leaves out files that link outside ``root``: the server sets
+    it, so a report about one vault never describes another's file.
 
     ``rules`` picks the rule set (``RULES_1_2`` by default, the one
     ``reindex.validation`` counts). Raises
@@ -570,6 +573,12 @@ def lint(root: Path, *, rules: str = RULES_1_2) -> LintReport:
     strict = rules == RULES_1_3
 
     files = _markdown_files(root)
+    if contained:
+        # Imported here so that commands which only lint start without the git module.
+        from knowledge.vault_source import stays_inside
+
+        resolved = root.resolve()
+        files = [path for path in files if stays_inside(path, resolved)]
     report = LintReport(vault=root.resolve().name, files=len(files), rules=rules)
     manifest = _read_manifest(root, report) if strict else _Manifest()
     rels = [path.relative_to(root).as_posix() for path in files]

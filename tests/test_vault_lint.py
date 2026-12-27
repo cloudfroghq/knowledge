@@ -110,7 +110,9 @@ def test_reindex_validation_keeps_the_1_2_rules_in_the_report_the_server_reads()
         and getattr(node.func.value, "id", "") == "vault_lint"
     ]
     assert calls, "the server must call vault_lint.lint for reindex.validation"
-    assert all(not call.keywords for call in calls), "reindex.validation takes the default (1.2) rule set"
+    assert all(kw.arg != "rules" for call in calls for kw in call.keywords), (
+        "reindex.validation takes the default (1.2) rule set"
+    )
 
 
 # --- the clean vault ------------------------------------------------------------------

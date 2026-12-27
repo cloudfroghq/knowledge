@@ -30,6 +30,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from knowledge import config, errors, settings
+from knowledge.vault_source import stays_inside
 
 log = logging.getLogger(__name__)
 
@@ -424,7 +425,10 @@ def _scan_vault_confluence_ids(
         # Scope directory does not exist; no files to scan
         return mapping
 
+    root = vault.resolve()
     for md_path in scope_dir.rglob("*.md"):
+        if not stays_inside(md_path, root):
+            continue
         try:
             post = fm.load(str(md_path))
             cid = post.metadata.get("confluence_id")
@@ -453,9 +457,10 @@ def _scan_vault_out_of_scope_confluence_ids(
     vault = _vault_root(vault_path)
     scope_dir = vault / scope_prefix.rstrip("/")
 
+    root = vault.resolve()
     for md_path in vault.rglob("*.md"):
-        # Skip files inside the scope directory
-        if scope_dir.is_dir() and md_path.is_relative_to(scope_dir):
+        # Skip files inside the scope directory, and links that leave the vault
+        if not stays_inside(md_path, root) or (scope_dir.is_dir() and md_path.is_relative_to(scope_dir)):
             continue
 
         try:

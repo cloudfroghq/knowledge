@@ -247,6 +247,10 @@ class VaultRegistry:
                 f"no vault named {slug!r} is registered; registered: {', '.join(self._specs)}",
             ) from None
 
+    def view(self, allowed: Sequence[str]) -> VaultView:
+        """The registry as a caller restricted to ``allowed`` sees it."""
+        return VaultView(self, allowed)
+
     def get(self, slug: str) -> VaultRuntime:
         """The runtime of vault ``slug``, opened on first request."""
         spec = self.spec(slug)
@@ -288,6 +292,50 @@ class VaultRegistry:
             close = getattr(runtime.indexer.store, "close", None)
             if callable(close):
                 close()
+
+
+class VaultView:
+    """The vaults one caller may see, with the reading interface of :class:`VaultRegistry`.
+
+    A vault outside ``allowed`` answers exactly as one that does not exist, and
+    no answer names it. The default is the server's when it is allowed,
+    otherwise the first allowed slug.
+    """
+
+    def __init__(self, base: VaultRegistry, allowed: Sequence[str]) -> None:
+        self._base = base
+        self._allowed = tuple(allowed)
+
+    def slugs(self) -> tuple[str, ...]:
+        # Read from the registry on every call: the served set may change.
+        return tuple(slug for slug in self._base.slugs() if slug in self._allowed)
+
+    def spec(self, slug: str) -> VaultSpec:
+        visible = self.slugs()
+        if slug not in visible:
+            raise errors.KnowledgeConfigError(
+                errors.E_VAULT_UNKNOWN,
+                f"no vault named {slug!r} is registered; registered: {', '.join(visible)}",
+            )
+        return self._base.spec(slug)
+
+    def get(self, slug: str) -> VaultRuntime:
+        self.spec(slug)
+        return self._base.get(slug)
+
+    @property
+    def default_slug(self) -> str:
+        visible = self.slugs()
+        if self._base.default_slug in visible:
+            return self._base.default_slug
+        first = next((slug for slug in self._allowed if slug in visible), None)
+        if first is None:
+            raise errors.KnowledgeConfigError(errors.E_SCOPE_REQUIRED, "this bearer may see no served vault")
+        return first
+
+    @property
+    def default(self) -> VaultRuntime:
+        return self.get(self.default_slug)
 
 
 # ---------------------------------------------------------------------------

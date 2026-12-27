@@ -183,6 +183,12 @@ W_EXTENSION_UNAVAILABLE_HTTP = "W_EXTENSION_UNAVAILABLE_HTTP"
 # ``vaults.yaml`` declares ``bearers`` and the server runs over stdio, where
 # no bearer is ever presented: the process runs as the person.
 W_BEARERS_IGNORED_STDIO = "W_BEARERS_IGNORED_STDIO"
+# Some bearers are limited to ``vaults`` and others are not: the latter still
+# see every vault, which is easy to leave that way by accident.
+W_BEARER_UNSCOPED = "W_BEARER_UNSCOPED"
+# A vault read by a bearer limited by ``vaults`` chose in its ``vault.yaml``
+# something only ``vaults.yaml`` may choose for it: the value is ignored.
+W_VAULT_MANIFEST_IGNORED = "W_VAULT_MANIFEST_IGNORED"
 # A vault declares a rerank provider and the variable its key comes from is
 # empty: the server starts and that vault searches without a judge.
 W_RERANK_KEY_MISSING = "W_RERANK_KEY_MISSING"

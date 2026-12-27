@@ -2,9 +2,12 @@
 
 Resolves the ``Authorization: Bearer <token>`` header to a principal
 (:mod:`knowledge.principals`) and leaves it on the request for what runs
-after: ``request.state.knowledge_principal`` holds its id and
-``request.state.knowledge_scopes`` its scopes. A token that matches no
-principal gets 401. Which scope a tool needs is decided by the tool itself
+after: ``request.state.knowledge_principal`` holds its id,
+``request.state.knowledge_scopes`` its scopes and
+``request.state.knowledge_vaults`` the slugs it may see (``None`` for all).
+An MCP session belongs to the caller that opened it: the same id presented by
+anyone else, or an id this process did not issue, gets 404, so a client
+initializes again. A token that matches no principal gets 401. Which scope a tool needs is decided by the tool itself
 (``knowledge.server`` reads the scopes back through the MCP request context),
 because the tool name travels inside the JSON-RPC body this middleware does
 not read.
@@ -22,10 +25,17 @@ from collections.abc import Awaitable, Callable
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp
 
 from knowledge import errors, principals
 
 log = logging.getLogger(__name__)
+
+_SESSION_HEADER = "mcp-session-id"
+
+# Who a session belongs to: the principal id and its vault set, never the token,
+# so renewing a token keeps the session.
+_Owner = tuple[str, frozenset[str] | None]
 
 # Exact paths that bypass auth.
 _UNAUTHENTICATED_PATHS: frozenset[str] = frozenset({"/health"})
@@ -56,6 +66,10 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
     the process-wide configuration decides them (``MCP_API_KEY``,
     ``MCP_ADMIN_KEY``, ``bearers``). Tokens are compared in constant time.
     """
+
+    def __init__(self, app: ASGIApp) -> None:
+        super().__init__(app)
+        self._sessions: dict[str, _Owner] = {}
 
     async def dispatch(  # type: ignore[override]
         self,
@@ -90,5 +104,21 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
         request.state.knowledge_principal = principal.id
         request.state.knowledge_scopes = principal.scopes
+        request.state.knowledge_vaults = principal.vaults
         log.debug("principal=%s path=%s", principal.id, path)
-        return await call_next(request)
+
+        owner: _Owner = (principal.id, None if principal.vaults is None else frozenset(principal.vaults))
+        session_id = request.headers.get(_SESSION_HEADER)
+        if session_id is not None and self._sessions.get(session_id) != owner:
+            log.warning("principal=%s presented a session it did not open; refused", principal.id)
+            return JSONResponse({"error": "session not found"}, status_code=404)
+
+        response = await call_next(request)
+
+        # Recorded before the response leaves, so nobody else can claim the id.
+        issued = response.headers.get(_SESSION_HEADER)
+        if session_id is None and issued is not None:
+            self._sessions[issued] = owner
+        elif session_id is not None and request.method == "DELETE" and response.status_code < 300:
+            self._sessions.pop(session_id, None)
+        return response
