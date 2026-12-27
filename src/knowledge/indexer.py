@@ -468,6 +468,35 @@ class VaultIndexer:
         """Whether a stored index was built under older rules for which files it reads."""
         return self._store.count() > 0 and self._store.get_meta().get("source_rules") != SOURCE_RULES
 
+    def prune_to_disk(self, *, everything: bool = False) -> bool:
+        """Drop, without embedding anything, every document that no longer matches its file.
+
+        ``everything`` drops them all. When something is dropped the link graph
+        goes too and the next use indexes again. Returns whether it dropped.
+        """
+        # A store nothing was written to may hold no tables yet.
+        if not self._store.count():
+            return False
+        stored = self._store.file_hashes()
+        current: dict[str, str] = {}
+        for path in [] if everything else self.source.markdown_files():
+            try:
+                current[_rel(path, self.vault_path)] = _file_hash(path)
+            except OSError:
+                continue
+        gone = [rel for rel, digest in stored.items() if current.get(rel) != digest]
+        if not gone:
+            return False
+        self._store.delete_files(gone)
+        self._store.set_meta({"source_rules": ""})
+        self._graph_path.unlink(missing_ok=True)
+        self._graph = LinkGraph()
+        self._graph_loaded = False
+        self._doc_ids = None
+        with self._keyword_lock:
+            self._keyword_index = None
+        return True
+
     def stale_identity(self) -> dict[str, tuple[str | None, str]]:
         """Each identity field the stored index disagrees on: ``{field: (stored, current)}``.
 
@@ -609,7 +638,15 @@ class VaultIndexer:
         count as ``updated``, not ``new``.
         """
         vault = self.vault_path
-        md_files = self.source.markdown_files()
+        md_files = []
+        hashes: dict[Path, str] = {}
+        for path in self.source.markdown_files():
+            try:
+                hashes[path] = _file_hash(path)
+            except OSError as exc:
+                log.warning("Skipping %s: it cannot be read: %s", path, exc)
+                continue
+            md_files.append(path)
         stats = {"files": len(md_files), "new": 0, "updated": 0, "unchanged": 0, "chunks": 0}
 
         # Wikilinks resolve against every Markdown file of this walk.
@@ -624,7 +661,7 @@ class VaultIndexer:
 
         for md_path in md_files:
             rel = _rel(md_path, vault)
-            file_h = _file_hash(md_path)
+            file_h = hashes[md_path]
 
             # Change detection
             if not force and existing.get(rel) == file_h:

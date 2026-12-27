@@ -391,7 +391,7 @@ def test_only_the_registry_functions_reach_the_unfiltered_registry() -> None:
         if isinstance(node, ast.Name) and node.id in {"_registry", "_base_registry"}
     }
 
-    assert users == {"registry", "_base_registry", "set_registry", "_record_count", "_after_refresh", "_reindex_blocking"}
+    assert users == {"registry", "_base_registry", "set_registry", "_record_count", "_after_refresh", "_after_pull", "_reindex_blocking"}
 
 
 # ---------------------------------------------------------------------------

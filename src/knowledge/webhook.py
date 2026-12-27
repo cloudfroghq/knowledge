@@ -245,11 +245,13 @@ def _run_reindex_job(
     vault_sync: Callable[[], bool] | None = None,
     refresh: SerialRefresh | None = None,
     after_refresh: Callable[[], None] | None = None,
+    after_pull: Callable[[], None] | None = None,
 ) -> None:
     """Refresh the vault and run the reindex. Logs everything.
 
-    ``after_refresh`` runs after the index, under the same lock: a vault with
-    tenant folders picks up there the ones the pull added or removed.
+    A vault with tenant folders resyncs them in ``after_pull``, before any
+    indexing, and indexes them in ``after_refresh``. Each step runs even when
+    the one before it failed.
 
     ``vault_sync`` refreshes the vault the indexer serves; without one the
     vault is indexed as it is on disk and no git command runs. ``refresh``
@@ -258,19 +260,33 @@ def _run_reindex_job(
     whatever else is running.
     """
 
+    def step(run: Callable[[], object]) -> None:
+        try:
+            run()
+        except Exception:
+            log.exception("[webhook] reindex failed")
+
+    def index_vault(force_now: bool) -> None:
+        log.info("[webhook] starting reindex (force=%s)", force_now)
+        stats = indexer.index(force=force_now, target="vault")
+        log.info("[webhook] reindex finished: %s", stats)
+
     def once(force_now: bool) -> None:
         with indexing_scope():
-            try:
-                if vault_sync is not None:
+            pulled = True
+            if vault_sync is not None:
+                try:
                     vault_sync()
-
-                log.info("[webhook] starting reindex (force=%s)", force_now)
-                stats = indexer.index(force=force_now, target="vault")
-                log.info("[webhook] reindex finished: %s", stats)
+                except Exception:
+                    log.exception("[webhook] pull failed")
+                    pulled = False
+            # A failed pull may still have moved files.
+            if after_pull is not None:
+                step(after_pull)
+            if pulled:
+                step(lambda: index_vault(force_now))
                 if after_refresh is not None:
-                    after_refresh()
-            except Exception:
-                log.exception("[webhook] reindex failed")
+                    step(after_refresh)
 
     if refresh is None:
         once(force)
@@ -285,9 +301,11 @@ async def _run_reindex_async(
     vault_sync: Callable[[], bool] | None = None,
     refresh: SerialRefresh | None = None,
     after_refresh: Callable[[], None] | None = None,
+    after_pull: Callable[[], None] | None = None,
 ) -> None:
     """Run the (sync) reindex job off the event loop."""
-    extra = {} if after_refresh is None else {"after_refresh": after_refresh}
+    hooks = {"after_refresh": after_refresh, "after_pull": after_pull}
+    extra = {name: hook for name, hook in hooks.items() if hook is not None}
     await asyncio.to_thread(_run_reindex_job, indexer, force, vault_sync=vault_sync, refresh=refresh, **extra)
 
 
@@ -453,7 +471,7 @@ def _staleness_probe(
                 (
                     p.stat().st_mtime
                     for p in root.rglob("*.md")
-                    if not any(part.startswith(".") for part in p.relative_to(root).parts)
+                    if p.is_file() and not any(part.startswith(".") for part in p.relative_to(root).parts)
                 ),
                 default=0.0,
             )
@@ -513,6 +531,7 @@ def register_health_route(
     vault_root: Path | None = None,
     state_dir: Path | None = None,
     sync_state: Callable[[], Mapping[str, Any]] | None = None,
+    hidden_root: str | None = None,
 ) -> None:
     """Register the public ``GET /health`` on the FastMCP server.
 
@@ -552,6 +571,10 @@ def register_health_route(
             # tool happened to run — a total-data-loss reading for a warm cache.
             store = indexer.store
             payload["indexed"] = store.count()
+            if hidden_root is not None:
+                # The tenant folders are not this public endpoint's to count.
+                tenant_files = [p for p in store.file_hashes() if p.startswith(f"{hidden_root}/")]
+                payload["indexed"] -= len(store.chunks(tenant_files))
             payload["vector_backend"] = store.vector_backend
             payload["index_version"] = int(store.get_meta().get("index_version", SCHEMA_VERSION))
         except Exception:
@@ -592,6 +615,7 @@ def register_reindex_route(
     refresh_lock: threading.Lock | None = None,
     vault: str | None = None,
     after_refresh: Callable[[], None] | None = None,
+    after_pull: Callable[[], None] | None = None,
 ) -> None:
     """Register ``POST /webhook/reindex`` on the FastMCP server.
 
@@ -639,6 +663,7 @@ def register_reindex_route(
             branch=branch,
             refresh=refresh,
             after_refresh=after_refresh,
+            after_pull=after_pull,
         )
 
 
@@ -653,6 +678,7 @@ def _queue_reindex(
     branch: str | None,
     refresh: SerialRefresh,
     after_refresh: Callable[[], None] | None = None,
+    after_pull: Callable[[], None] | None = None,
 ) -> Response:
     """Answer an authenticated delivery: refuse a retired target, ignore a push elsewhere, or queue a run."""
     target = request.query_params.get("target", "vault")
@@ -718,7 +744,11 @@ def _queue_reindex(
             force,
             vault_sync=vault_sync,
             refresh=refresh,
-            **({} if after_refresh is None else {"after_refresh": after_refresh}),
+            **{
+                name: hook
+                for name, hook in (("after_refresh", after_refresh), ("after_pull", after_pull))
+                if hook is not None
+            },
         ),
     )
 
@@ -734,6 +764,7 @@ class VaultHook:
     branch: str
     refresh_lock: threading.Lock
     after_refresh: Callable[[], None] | None = None
+    after_pull: Callable[[], None] | None = None
 
 
 def register_vault_reindex_route(mcp: Any, hook_for: Callable[[str], VaultHook | None]) -> None:
@@ -780,4 +811,5 @@ def register_vault_reindex_route(mcp: Any, hook_for: Callable[[str], VaultHook |
             branch=hook.branch,
             refresh=refresh,
             after_refresh=hook.after_refresh,
+            after_pull=hook.after_pull,
         )

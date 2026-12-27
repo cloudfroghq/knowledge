@@ -25,6 +25,7 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -50,7 +51,7 @@ from knowledge.rerank import Reranker
 from knowledge.settings import TENANTS_INDEX_DIR, EmbeddingSettings, Settings, VaultSpec, parse_vaults_file
 from knowledge.stores import INDEX_FILE, SCHEMA_VERSION, SQLiteStore, read_live_schema_version, read_schema_version
 from knowledge.usage import UsageTracker
-from knowledge.vault_source import DirectoryVaultSource
+from knowledge.vault_source import DirectoryVaultSource, real_directory
 
 log = logging.getLogger(__name__)
 
@@ -90,7 +91,11 @@ class VaultRuntime:
 
     @property
     def vault_path(self) -> Path:
-        return self.indexer.vault_path
+        root = self.indexer.vault_path
+        if self.spec.parent is not None and not real_directory(root):
+            # A tenant folder that stopped being its own directory: nothing is read through it.
+            return self.spec.index_dir / "_gone"
+        return root
 
     @property
     def embedder(self) -> EmbeddingProvider:
@@ -137,19 +142,55 @@ def build_runtime(
     else:
         spec.index_dir.mkdir(parents=True, exist_ok=True)
     indexer = VaultIndexer(
-        source=DirectoryVaultSource(vault_path, sync=sync),
+        source=DirectoryVaultSource(vault_path, sync=sync, pinned=spec.parent is not None),
         store=store,
         embedder=embedder,
         state_dir=spec.index_dir,
     )
     usage = UsageTracker(spec.index_dir / "usage_stats.json", flush_interval_s=USAGE_FLUSH_INTERVAL_S)
-    return VaultRuntime(
+    runtime = VaultRuntime(
         spec=spec,
         indexer=indexer,
         usage=usage,
         memory=memory if memory is not None else NullMemoryClient(),
         judge=judge if judge is not None else NullJudge(),
     )
+    if spec.parent is not None:
+        reconcile(runtime)
+    return runtime
+
+
+def _folder_changed(spec: VaultSpec) -> bool:
+    """Whether the index of a tenant vault was built from another folder than the one there now."""
+    from knowledge import tenants
+
+    try:
+        now = tenants.folder_id(spec.require_path())
+    except OSError:
+        return True
+    try:
+        return (spec.index_dir / tenants.FOLDER_ID_FILE).read_text(encoding="ascii") != now
+    except (OSError, ValueError):
+        return True
+
+
+def _drop_foreign_index(spec: VaultSpec) -> None:
+    """Delete an index that was not built from this folder, then note the folder it is for."""
+    from knowledge import tenants
+
+    if _folder_changed(spec):
+        shutil.rmtree(spec.index_dir, ignore_errors=True)
+    spec.index_dir.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        (spec.index_dir / tenants.FOLDER_ID_FILE).write_text(
+            tenants.folder_id(spec.require_path()), encoding="ascii"
+        )
+
+
+def reconcile(runtime: VaultRuntime) -> None:
+    """Drop from a tenant's index whatever its folder no longer holds, before it is served."""
+    if runtime.indexer.prune_to_disk():
+        runtime.index_state["ready"] = False
 
 
 def open_store(spec: VaultSpec) -> VectorStore:
@@ -281,6 +322,19 @@ class VaultRegistry:
                     _close(runtime)
             return dropped
 
+    def reconcile_children(self, parent: str) -> None:
+        """Bring every open tenant runtime of ``parent`` in line with its folder, without embedding."""
+        with self._lock:
+            for slug, runtime in list(self._runtimes.items()):
+                if runtime.spec.parent != parent:
+                    continue
+                if _folder_changed(runtime.spec):
+                    # Another folder under the same name: reopening drops the whole index.
+                    del self._runtimes[slug]
+                    _close(runtime)
+                else:
+                    reconcile(runtime)
+
     def empty(self, parent: str, slug: str) -> VaultRuntime:
         """A vault with nothing in it, under ``slug``: what a tenant without a folder is served.
 
@@ -313,9 +367,14 @@ class VaultRegistry:
     def get(self, slug: str) -> VaultRuntime:
         """The runtime of vault ``slug``, opened on first request."""
         spec = self.spec(slug)
+        if spec.parent is not None and not real_directory(spec.require_path()):
+            return self.empty(spec.parent, slug)
         with self._lock:
             runtime = self._runtimes.get(slug)
             if runtime is None:
+                if spec.parent is not None:
+                    # Before the store is opened: it may delete the index directory.
+                    _drop_foreign_index(spec)
                 runtime = self._build(spec)
                 self._runtimes[slug] = runtime
             self._used[slug] = time.monotonic()

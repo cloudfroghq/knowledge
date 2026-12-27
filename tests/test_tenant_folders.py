@@ -6,6 +6,7 @@ import asyncio
 import base64
 import importlib.util
 import json
+import shutil
 import sys
 import time
 from collections.abc import Iterator
@@ -22,7 +23,7 @@ from mcp.server.lowlevel.server import request_ctx
 from mcp.shared.context import RequestContext
 from starlette.requests import Request
 
-from knowledge import errors, registry, server, settings, tokens
+from knowledge import auth, errors, registry, server, settings, tokens, webhook
 
 from test_tenant_isolation import (
     _ALL_FUNCTIONS,
@@ -143,7 +144,7 @@ def test_a_slug_without_a_folder_is_an_empty_vault_and_writes_nothing(clone: Pat
     failed, text = _call(slug, "search", {"query": "gateway"})
 
     assert not failed and MARK_TEXT not in text and "Start.md" not in text
-    assert not (clone.parent / "data/tenants" / slug).exists()
+    assert not (clone.parent / "data/tenants/whole" / slug).exists()
 
 
 def test_a_new_folder_is_served_after_a_refresh_and_a_removed_one_answers_empty(clone: Path) -> None:
@@ -159,17 +160,17 @@ def test_a_new_folder_is_served_after_a_refresh_and_a_removed_one_answers_empty(
     _failed, replayed = _call("initech", "search", {"query": "gateway"})
 
     assert "Note.md" not in replayed
-    assert not (clone.parent / "data/tenants/initech").exists()
+    assert not (clone.parent / "data/tenants/whole/initech").exists()
 
 
-def test_a_missing_tenant_root_removes_nothing(clone: Path) -> None:
+def test_a_missing_checkout_removes_nothing(clone: Path) -> None:
     reg = server._base_registry()
-    (clone / "Tenants").rename(clone / "Moved")
+    clone.rename(clone.parent / "moved")
 
     server._refresh_children(reg, "whole")
 
     assert reg.slugs() == ("whole", "acme", "globex")
-    assert (clone.parent / "data/tenants/acme").exists()
+    assert (clone.parent / "data/tenants/whole/acme").exists()
 
 
 def test_idle_tenant_runtimes_are_closed_and_reopened(clone: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,6 +292,131 @@ def test_a_tenant_folder_cannot_be_the_default_vault(clone: Path, tmp_path: Path
         registry.parse_vaults_file(path)
 
     assert "cannot be the default" in str(raised.value)
+
+
+def _link_acme_to_globex(clone: Path) -> None:
+    shutil.rmtree(clone / "Tenants/acme")
+    (clone / "Tenants/acme").symlink_to("globex", target_is_directory=True)
+
+
+def test_a_folder_turned_into_a_link_is_not_read_before_any_resync(clone: Path) -> None:
+    rt = server.registry().get("acme")
+    _link_acme_to_globex(clone)
+
+    assert server._read_body(rt, "Plan.md") is None
+    assert rt.indexer.source.markdown_files() == []
+    for name, args in (("get_document", {"file_path": "Plan.md"}), ("search", {"query": "gateway figures"})):
+        _failed, text = _call("acme", name, args)
+        assert MARK_TEXT not in text, text
+
+
+def test_tenants_are_resynced_after_the_pull_even_if_the_parent_index_fails(clone: Path) -> None:
+    class _Broken:
+        def index(self, **_kwargs: Any) -> dict[str, int]:
+            raise RuntimeError("boom")
+
+    ran: list[str] = []
+    webhook._run_reindex_job(
+        _Broken(),
+        vault_sync=lambda: True,
+        after_pull=lambda: ran.append("pull"),
+        after_refresh=lambda: ran.append("index"),
+    )
+
+    assert ran == ["pull", "index"]
+
+
+@pytest.mark.parametrize("kind", ["dangling", "directory"])
+def test_an_unreadable_markdown_entry_does_not_stop_an_index_run(clone: Path, kind: str) -> None:
+    entry = clone / "Tenants/acme/odd.md"
+    if kind == "dangling":
+        entry.symlink_to("nothing.md")
+    else:
+        _write(entry / "inner.txt", "x")
+
+    server.registry().get("whole").indexer.index(target="vault")
+    server.registry().get("acme").indexer.index(target="vault")
+
+    assert set(server.registry().get("acme").indexer.store.file_hashes()) == {"Start.md"}
+
+
+def test_the_index_of_a_tenant_is_keyed_by_its_parent(clone: Path) -> None:
+    assert server.registry().get("acme").spec.index_dir == clone.parent / "data/tenants/whole/acme"
+
+
+def _restart() -> None:
+    server.registry().close()
+    server.set_registry(None)
+
+
+def test_a_slug_reused_while_stopped_is_not_served_the_old_index(clone: Path) -> None:
+    shutil.rmtree(clone / "Tenants/acme")
+    _write(clone / "Tenants/acme/New.md", _note("New", "one", "gateway fresh."))
+    _restart()
+
+    rt = server.registry().get("acme")
+
+    assert "Start.md" not in rt.indexer.store.file_hashes()
+    _failed, text = _call("acme", "search", {"query": "gateway"})
+    assert "New.md" in text and "Start.md" not in text
+
+
+def test_an_orphan_index_is_deleted_by_a_later_refresh(clone: Path) -> None:
+    shutil.rmtree(clone / "Tenants/acme")
+    _restart()
+
+    server._refresh_children(server._base_registry(), "whole")
+
+    assert not (clone.parent / "data/tenants/whole/acme").exists()
+
+
+def test_removing_the_last_folder_removes_every_tenant(clone: Path) -> None:
+    reg = server._base_registry()
+    shutil.rmtree(clone / "Tenants")
+
+    server._refresh_children(reg, "whole")
+
+    assert reg.slugs() == ("whole",)
+    assert not (clone.parent / "data/tenants/whole/acme").exists()
+
+
+def test_a_tenant_reindex_with_pull_resyncs_every_tenant(clone: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _pull(_self: Any) -> str:
+        _write(clone / "Tenants/globex/Extra.md", _note("Extra", "two", "gateway extra."))
+        return "pulled"
+
+    monkeypatch.setattr(registry.VaultRuntime, "sync_vault_outcome", _pull)
+    mark = server._current_vault.set("acme")
+    try:
+        server._reindex_blocking(pull=True)
+    finally:
+        server._current_vault.reset(mark)
+
+    assert "Extra.md" in server.registry().get("globex").indexer.store.file_hashes()
+
+
+def test_health_does_not_count_tenant_chunks(clone: Path) -> None:
+    with _serving() as base:
+        indexed = httpx.get(f"{base}/health").json()["indexed"]
+
+    store = server.registry().get("whole").indexer.store
+    assert indexed == len(store.chunks(["Handbook.md"]))
+
+
+@pytest.mark.parametrize("exp", [float("inf"), float("nan"), 10**400])
+def test_an_absurd_expiry_resolves_to_nobody(clone: Path, exp: float) -> None:
+    assert tokens.resolve(_sign("acme", exp=exp), settings.current().issuers) is None
+
+
+def test_an_idle_mcp_session_is_forgotten() -> None:
+    sessions = auth._Sessions(idle_seconds=10.0, limit=2)
+    sessions.open("a", ("one", None), now=0.0)
+
+    assert sessions.owner("a", now=5.0) == ("one", None)
+    assert sessions.owner("a", now=16.0) is None
+    for n, name in enumerate(("b", "c", "d")):
+        sessions.open(name, ("one", None), now=20.0 + n)
+    assert sessions.owner("b", now=23.0) is None and sessions.owner("d", now=23.0) == ("one", None)
 
 
 def test_the_compose_resolver_nests_only_inside_a_tenant_root(tmp_path: Path) -> None:

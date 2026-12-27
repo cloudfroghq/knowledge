@@ -20,8 +20,19 @@ log = logging.getLogger(__name__)
 INDEX_DIR_NAME = settings.TENANTS_INDEX_DIR
 
 
+#: File in a tenant's index directory that names the folder the index was built from.
+FOLDER_ID_FILE = "folder_id"
+
+
 def index_root(parent: settings.VaultSpec) -> Path:
-    return parent.index_dir.parent / INDEX_DIR_NAME
+    """Where the tenant indexes of ``parent`` live: two parents never share one."""
+    return parent.index_dir.parent / INDEX_DIR_NAME / parent.slug
+
+
+def folder_id(folder: Path) -> str:
+    """What tells one folder at a path from the next one created there."""
+    found = folder.lstat()
+    return f"{found.st_dev}:{found.st_ino}"
 
 
 def child_spec(parent: settings.VaultSpec, slug: str, folder: Path) -> settings.VaultSpec:
@@ -59,6 +70,10 @@ def discover(parent: settings.VaultSpec) -> list[settings.VaultSpec] | None:
     base = parent.path.resolve()
     root = base / parent.tenant_root
     try:
+        # git drops an empty directory: a checkout with files and no folder has no
+        # tenants, while a missing or empty one says nothing about them.
+        if not root.exists() and not root.is_symlink():
+            return [] if any(base.iterdir()) else None
         if root.resolve() != root or not root.is_dir():
             return None
         entries = sorted(root.iterdir())

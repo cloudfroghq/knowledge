@@ -317,10 +317,16 @@ def _sync_children(reg: VaultRegistry, parent: str, *, remove: bool) -> list[str
     specs = tenants.discover(reg.spec(parent))
     if specs is None:
         return []
-    for dropped in reg.sync_children(parent, specs):
-        if remove:
-            shutil.rmtree(dropped.index_dir, ignore_errors=True)
-    return [spec.slug for spec in specs if reg.spec(spec.slug).parent == parent]
+    reg.sync_children(parent, specs)
+    reg.reconcile_children(parent)
+    served = [spec.slug for spec in specs if reg.spec(spec.slug).parent == parent]
+    if remove:
+        # Every index without a folder, including one left while the server was stopped.
+        root = tenants.index_root(reg.spec(parent))
+        for index_dir in root.iterdir() if root.is_dir() else ():
+            if index_dir.name not in served:
+                shutil.rmtree(index_dir, ignore_errors=True)
+    return served
 
 
 def _refresh_children(reg: VaultRegistry, parent: str, *, force: bool = False) -> None:
@@ -2486,12 +2492,15 @@ def _reindex_blocking(force: bool = False, pull: bool = False) -> tuple[dict[str
 
     rt = _vault()
     reg = _base_registry()
-    if rt.spec.parent is not None and pull:
+    if rt.spec.parent is not None:
         # Only the parent owns the checkout: its refresh and its lock serve the tenant.
-        parent = reg.get(rt.spec.parent)
+        parent, slug = reg.get(rt.spec.parent), rt.spec.slug
         with parent.refresh_lock, indexing_scope():
-            outcome = parent.sync_vault_outcome()
-            _sync_children(reg, parent.spec.slug, remove=True)
+            outcome = SYNC_SKIPPED_PULL_FALSE
+            if pull:
+                outcome = parent.sync_vault_outcome()
+                _refresh_children(reg, parent.spec.slug)
+                rt = reg.get(slug) if slug in reg.slugs() else reg.empty(parent.spec.slug, slug)
             stats = dict(rt.indexer.index(force=force, target="vault"))
         return stats, outcome, _validation(rt)
     # One refresh of a vault at a time: the reindex webhook pulls and indexes
@@ -2500,8 +2509,12 @@ def _reindex_blocking(force: bool = False, pull: bool = False) -> tuple[dict[str
     # stale index for the whole run.
     with rt.refresh_lock, indexing_scope():
         outcome = rt.sync_vault_outcome() if pull else SYNC_SKIPPED_PULL_FALSE
-        stats: dict[str, Any] = dict(rt.indexer.index(force=force, target="vault"))
         if rt.spec.tenant_root is not None:
+            # Right after the pull and before any indexing, which may fail or take long.
+            _sync_children(reg, rt.spec.slug, remove=True)
+        try:
+            stats: dict[str, Any] = dict(rt.indexer.index(force=force, target="vault"))
+        finally:
             _refresh_children(reg, rt.spec.slug, force=force)
     return stats, outcome, _validation(rt)
 
@@ -3067,6 +3080,7 @@ def http_app(app: FastMCP, *, serve_reindex_webhook: bool = True) -> Any:
         vault_root=rt.vault_path,
         state_dir=rt.spec.index_dir,
         sync_state=_sync_state_for(rt),
+        hidden_root=rt.spec.tenant_root,
     )
     if serve_reindex_webhook:
         _load_extension("git-webhook").register_reindex_route(
@@ -3077,6 +3091,7 @@ def http_app(app: FastMCP, *, serve_reindex_webhook: bool = True) -> Any:
             refresh_lock=rt.refresh_lock,
             vault=rt.spec.slug,
             after_refresh=_after_refresh(rt.spec),
+            after_pull=_after_pull(rt.spec),
         )
     else:
         log.info(
@@ -3096,6 +3111,18 @@ def _after_refresh(spec: _settings.VaultSpec) -> Callable[[], None] | None:
         return None
     reg = _base_registry()
     return lambda: _refresh_children(reg, spec.slug)
+
+
+def _after_pull(spec: _settings.VaultSpec) -> Callable[[], None] | None:
+    """What a webhook run of ``spec`` does right after the pull, before any indexing."""
+    if spec.tenant_root is None:
+        return None
+    reg = _base_registry()
+
+    def resync() -> None:
+        _sync_children(reg, spec.slug, remove=True)
+
+    return resync
 
 
 def _register_vault_webhooks(app: FastMCP) -> None:
@@ -3120,6 +3147,7 @@ def _register_vault_webhooks(app: FastMCP) -> None:
             branch=spec.git_branch,
             refresh_lock=rt.refresh_lock,
             after_refresh=_after_refresh(spec),
+            after_pull=_after_pull(spec),
         )
     webhook.register_vault_reindex_route(app, hooks.get)
 
