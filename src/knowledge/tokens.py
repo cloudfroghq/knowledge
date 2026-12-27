@@ -48,7 +48,7 @@ def resolve(token: str, issuers: Sequence[settings.IssuerSpec]) -> tuple[princip
         return None
     try:
         header = jwt.get_unverified_header(token)
-    except jwt.PyJWTError:
+    except Exception:  # hostile input: any failure is a refusal, never a 500
         return None
     if header.get("alg") != ALGORITHM:
         return None
@@ -73,7 +73,7 @@ def _verified(
             leeway=_LEEWAY_SECONDS,
             options={"require": ["exp", "iat", "aud", "iss"]},
         )
-    except (jwt.PyJWTError, errors.KnowledgeConfigError):
+    except Exception:  # an infinite or absurd date raises outside PyJWT's own errors
         return None
     issued, expires, slug = claims.get("iat"), claims.get("exp"), claims.get("vault")
     if not isinstance(issued, (int, float)) or not isinstance(expires, (int, float)):

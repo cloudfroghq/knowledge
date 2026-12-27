@@ -20,6 +20,8 @@ that authenticate via their own mechanism) are listed in
 from __future__ import annotations
 
 import logging
+import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -59,6 +61,47 @@ def _misconfigured(message: str) -> JSONResponse:
     return JSONResponse({"error": f"server misconfigured: {message}"}, status_code=500)
 
 
+#: Seconds without a request after which a session is forgotten, and the most kept.
+_SESSION_IDLE_S = 24 * 3600.0
+_SESSION_LIMIT = 10_000
+
+
+class _Sessions:
+    """Who owns each session id, forgotten when idle and bounded in number."""
+
+    def __init__(self, idle_seconds: float = _SESSION_IDLE_S, limit: int = _SESSION_LIMIT) -> None:
+        self._idle = idle_seconds
+        self._limit = limit
+        # Least recently used first.
+        self._entries: OrderedDict[str, tuple[_Owner, float]] = OrderedDict()
+
+    def _expire(self, now: float) -> None:
+        while self._entries and now - next(iter(self._entries.values()))[1] > self._idle:
+            self._entries.popitem(last=False)
+
+    def open(self, session_id: str, owner: _Owner, *, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        self._expire(now)
+        self._entries[session_id] = (owner, now)
+        self._entries.move_to_end(session_id)
+        while len(self._entries) > self._limit:
+            self._entries.popitem(last=False)
+
+    def owner(self, session_id: str, *, now: float | None = None) -> _Owner | None:
+        now = time.monotonic() if now is None else now
+        self._expire(now)
+        entry = self._entries.get(session_id)
+        return None if entry is None else entry[0]
+
+    def touch(self, session_id: str) -> None:
+        entry = self._entries.get(session_id)
+        if entry is not None:
+            self.open(session_id, entry[0])
+
+    def close(self, session_id: str) -> None:
+        self._entries.pop(session_id, None)
+
+
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     """Reject any request that does not present the token of a known principal.
 
@@ -69,7 +112,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
     def __init__(self, app: ASGIApp) -> None:
         super().__init__(app)
-        self._sessions: dict[str, _Owner] = {}
+        self._sessions = _Sessions()
 
     async def dispatch(  # type: ignore[override]
         self,
@@ -121,16 +164,18 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             None if principal.vaults is None else frozenset(principal.vaults),
         )
         session_id = request.headers.get(_SESSION_HEADER)
-        if session_id is not None and self._sessions.get(session_id) != owner:
-            log.warning("principal=%s presented a session it did not open; refused", principal.id)
-            return JSONResponse({"error": "session not found"}, status_code=404)
+        if session_id is not None:
+            if self._sessions.owner(session_id) != owner:
+                log.warning("principal=%s presented a session it did not open; refused", principal.id)
+                return JSONResponse({"error": "session not found"}, status_code=404)
+            self._sessions.touch(session_id)
 
         response = await call_next(request)
 
         # Recorded before the response leaves, so nobody else can claim the id.
         issued = response.headers.get(_SESSION_HEADER)
         if session_id is None and issued is not None:
-            self._sessions[issued] = owner
+            self._sessions.open(issued, owner)
         elif session_id is not None and request.method == "DELETE" and response.status_code < 300:
-            self._sessions.pop(session_id, None)
+            self._sessions.close(session_id)
         return response
