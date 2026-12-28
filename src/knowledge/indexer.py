@@ -36,7 +36,7 @@ log = logging.getLogger(__name__)
 #: Version of the rules for which files of a vault are read. Raise it when a
 #: file that was indexed stops counting: an index built under another one is
 #: brought up to date before it serves.
-SOURCE_RULES = "2"
+SOURCE_RULES = "3"
 
 #: Chunks embedded per provider call.
 EMBED_BATCH = 32

@@ -62,6 +62,7 @@ from knowledge.ports import (
 )
 from knowledge.registry import VaultRegistry, VaultRuntime, VaultView
 from knowledge.stores import SCHEMA_VERSION
+from knowledge.vault_source import is_note
 
 log = logging.getLogger(__name__)
 
@@ -1013,19 +1014,22 @@ def _drop_redundant_title(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _vault_file(rt: VaultRuntime, file_path: str) -> Path | None:
-    """The regular file ``file_path`` names inside the vault of ``rt``; ``None`` for any other path.
+    """The note ``file_path`` names in the vault of ``rt``; ``None`` for any other path.
 
-    The path is resolved, symlinks included, before it is checked: ``..``
-    segments, an absolute path or a link that lands outside the vault name no
-    vault file, and the caller answers exactly as for a file that does not
-    exist, so a reader cannot probe the server's filesystem.
+    Only what the index accepts is served (:func:`vault_source.is_note`), under
+    the exact path the index would give it: no ``..``, no absolute path, no
+    linked directory on the way. The caller answers every other path exactly as
+    a file that does not exist, so a reader cannot probe the server's files.
     """
     root = rt.vault_path.resolve()
-    try:
-        full_path = (root / file_path).resolve()
-    except (OSError, RuntimeError, ValueError):
+    relative = Path(file_path)
+    if relative.is_absolute() or relative.as_posix() != file_path or "\x00" in file_path:
         return None
-    if not full_path.is_relative_to(root) or not full_path.is_file():
+    full_path = root / relative
+    try:
+        if full_path.parent.resolve() != full_path.parent or not is_note(full_path, root, root):
+            return None
+    except (OSError, RuntimeError, ValueError):
         return None
     return full_path
 

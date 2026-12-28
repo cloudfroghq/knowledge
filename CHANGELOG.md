@@ -28,6 +28,8 @@ Contract unchanged at 2.0.0: every tool response is byte-identical (the frozen g
 ### Security
 
 - Notes reached through a link that leaves the vault are no longer indexed or served.
+- `get_document` and every other tool that reads a file serve only notes (`.md` files outside dot-prefixed paths). Before, any file inside the vault was readable by path, `.git/config` included; links to such files are no longer indexed either.
+- `infra/compose.yml` passes `KNOWLEDGE_ISSUER_PUBLIC_KEY` and `KNOWLEDGE_ISSUER_PUBLIC_KEY_NEXT` to the container.
 - MCP sessions are bound to the caller that opened them, forgotten after 24 idle hours and capped per caller.
 
 ### Fixed
