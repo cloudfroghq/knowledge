@@ -20,15 +20,15 @@ from pathlib import Path
 from typing import Any
 
 from knowledge import errors
-from knowledge.vault_source import stays_inside
+from knowledge.vault_source import is_note
 
 log = logging.getLogger(__name__)
 
 
 def _notes(vault: Path) -> list[Path]:
-    """The Markdown files of ``vault``, leaving out links that resolve outside it."""
+    """The notes of ``vault``."""
     root = vault.resolve()
-    return [md for md in vault.rglob("*.md") if stays_inside(md, root)]
+    return [md for md in vault.rglob("*.md") if is_note(md, vault, root)]
 
 
 def extract_flow_steps(content: str) -> list[str]:

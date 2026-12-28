@@ -33,6 +33,23 @@ def stays_inside(path: Path, root: Path) -> bool:
         return False
 
 
+def is_note(path: Path, base: Path, root: Path) -> bool:
+    """Whether ``path``, a file under ``base``, is a note: what is indexed, and all that is ever served.
+
+    A note is a regular ``.md`` file with no dot-prefixed segment whose real
+    location, links resolved, is such a file too and stays under ``root``
+    (``base`` resolved). A link to ``.git/config`` named ``x.md`` is not one.
+    """
+    try:
+        relative = path.relative_to(base)
+        target = path.resolve()
+        if not path.is_file() or not target.is_relative_to(root):
+            return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return all(p.suffix == ".md" and not is_hidden(p) for p in (relative, target.relative_to(root)))
+
+
 def real_directory(root: Path) -> bool:
     """Whether ``root`` is still a directory at exactly that path, no link anywhere on the way."""
     try:
@@ -63,12 +80,7 @@ class DirectoryVaultSource:
         if self.pinned and not real_directory(self.root):
             return []
         root = self.root.resolve()
-        # A dangling link or a directory named like a note is not a note.
-        return [
-            path
-            for path in sorted(self.root.rglob("*.md"))
-            if not is_hidden(path.relative_to(self.root)) and stays_inside(path, root) and path.is_file()
-        ]
+        return [path for path in sorted(self.root.rglob("*.md")) if is_note(path, self.root, root)]
 
     def sync(self) -> bool:
         """Refresh the directory; ``False`` when there is no refresh or nothing was pulled."""
