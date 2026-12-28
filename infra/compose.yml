@@ -61,6 +61,10 @@ services:
       MCP_HTTP_PORT: "8000"
       # Vault injection.
       KNOWLEDGE_VAULTS_YAML: ${KNOWLEDGE_VAULTS_YAML:-}
+      # Public keys of the `issuers` in that manifest (`public_key_env`): the
+      # current one and, during a rotation, the next one. Not secrets.
+      KNOWLEDGE_ISSUER_PUBLIC_KEY: ${KNOWLEDGE_ISSUER_PUBLIC_KEY:-}
+      KNOWLEDGE_ISSUER_PUBLIC_KEY_NEXT: ${KNOWLEDGE_ISSUER_PUBLIC_KEY_NEXT:-}
       GIT_DEPLOY_KEY_B64: ${GIT_DEPLOY_KEY_B64:-}
       # Single-vault mode, used only while KNOWLEDGE_VAULTS_YAML is empty.
       VAULT_PATH: ${VAULT_PATH:-/data/vaults/default}
