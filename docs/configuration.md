@@ -34,6 +34,23 @@ vaults:
 - An entry can declare `repo` (the server then clones and pulls it), `git`, `webhook`, `features`, `memory` and `embeddings`; the top-level `bearers` list gives each HTTP client its own token and scopes. The full annotated example is [`vaults.yaml.example`](../vaults.yaml.example); procedures are in [`docs/runbooks/serve-multiple-vaults.md`](runbooks/serve-multiple-vaults.md).
 - Try it with the fixtures: copy `tests/fixtures/vaults/alpha` and `tests/fixtures/vaults/beta` next to the file, then `uv run cloudfrog-knowledge serve --transport stdio --vaults path/to/vaults.yaml`; `search` with `"vault":"beta"` queries the second one.
 
+## Tenant folders and signed tokens
+
+A vault that declares `repo` may set `tenant_root`, a relative folder of its checkout: each direct subfolder is then a vault of its own, named by the folder, without a manifest entry. The top-level `issuers` list says who may sign short-lived read-only tokens for those vaults (Ed25519 public keys named by environment variable, never written in the file).
+
+```yaml
+version: 1
+data_dir: ~/.local/share/knowledge
+vaults:
+  - slug: notes
+    path: ./notes
+    default: true
+    repo: https://example.com/acme/notes.git
+    tenant_root: Tenants
+```
+
+The index of each tenant is `<data_dir>/tenants/<parent>/<folder>`. The `issuers` fields and the rules for folders and tokens are in the [runbook](runbooks/serve-multiple-vaults.md).
+
 ## Where the index lives
 
 With `vaults.yaml`: `<data_dir>/<slug>` (`KNOWLEDGE_HOME` overrides `data_dir`). With `VAULT_PATH`, the slug is `CHROMA_COLLECTION`, else the `slug` of the vault's `vault.yaml`, else `vault`, and the index directory is the first of: `KNOWLEDGE_INDEX_DIR`, `CHROMA_PERSIST_DIR`, `<KNOWLEDGE_HOME>/<slug>` (only with an explicit `KNOWLEDGE_HOME`) and `<checkout>/.data/<slug>`. When you run an installed package with `VAULT_PATH`, set `KNOWLEDGE_INDEX_DIR` or `KNOWLEDGE_HOME` so the index lands where you expect. Next to `index.sqlite` live `link_graph.json`, `usage_stats.json`, `index_meta.json` and `skipped_files.json`.

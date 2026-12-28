@@ -26,8 +26,9 @@ import json
 import logging
 import os
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -46,10 +47,10 @@ from knowledge.ports import (
     VectorStore,
 )
 from knowledge.rerank import Reranker
-from knowledge.settings import EmbeddingSettings, Settings, VaultSpec, parse_vaults_file
+from knowledge.settings import TENANTS_INDEX_DIR, EmbeddingSettings, Settings, VaultSpec, parse_vaults_file
 from knowledge.stores import INDEX_FILE, SCHEMA_VERSION, SQLiteStore, read_live_schema_version, read_schema_version
 from knowledge.usage import UsageTracker
-from knowledge.vault_source import DirectoryVaultSource
+from knowledge.vault_source import DirectoryVaultSource, real_directory
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +59,9 @@ log = logging.getLogger(__name__)
 #: interval. A hard crash loses at most this much of the counts;
 #: ``VaultRegistry.close`` and interpreter exit write the rest.
 USAGE_FLUSH_INTERVAL_S = 2.0
+
+#: Seconds without a request after which a tenant vault's runtime is closed.
+TENANT_IDLE_S = 900.0
 
 try:  # POSIX only; elsewhere two migrations of one directory are not serialized.
     import fcntl
@@ -86,7 +90,11 @@ class VaultRuntime:
 
     @property
     def vault_path(self) -> Path:
-        return self.indexer.vault_path
+        root = self.indexer.vault_path
+        if self.spec.parent is not None and not real_directory(root):
+            # A tenant folder that stopped being its own directory: nothing is read through it.
+            return self.spec.index_dir / "_gone"
+        return root
 
     @property
     def embedder(self) -> EmbeddingProvider:
@@ -133,19 +141,63 @@ def build_runtime(
     else:
         spec.index_dir.mkdir(parents=True, exist_ok=True)
     indexer = VaultIndexer(
-        source=DirectoryVaultSource(vault_path, sync=sync),
+        source=DirectoryVaultSource(vault_path, sync=sync, pinned=spec.parent is not None),
         store=store,
         embedder=embedder,
         state_dir=spec.index_dir,
     )
+    # Before the usage counts are read: an index of another folder loses them.
+    pruned = spec.parent is not None and _reconcile(spec, indexer)
     usage = UsageTracker(spec.index_dir / "usage_stats.json", flush_interval_s=USAGE_FLUSH_INTERVAL_S)
-    return VaultRuntime(
+    runtime = VaultRuntime(
         spec=spec,
         indexer=indexer,
         usage=usage,
         memory=memory if memory is not None else NullMemoryClient(),
         judge=judge if judge is not None else NullJudge(),
     )
+    if pruned:
+        runtime.index_state["ready"] = False
+    return runtime
+
+
+def _folder_changed(spec: VaultSpec) -> bool:
+    """Whether the index of a tenant vault was built from another folder than the one there now."""
+    from knowledge import tenants
+
+    try:
+        now = tenants.folder_id(spec.require_path())
+    except OSError:
+        return True
+    try:
+        return (spec.index_dir / tenants.FOLDER_ID_FILE).read_text(encoding="ascii") != now
+    except (OSError, ValueError):
+        return True
+
+
+def _reconcile(spec: VaultSpec, indexer: VaultIndexer) -> bool:
+    """Drop from a tenant's index whatever its folder no longer holds, before it is served.
+
+    A new identity of the folder (a reboot, a fresh clone, or another folder
+    under the same name) costs no embedding: unchanged files keep their vectors.
+    """
+    from knowledge import tenants
+
+    changed = _folder_changed(spec)
+    pruned = indexer.prune_to_disk(other_folder=changed)
+    if changed:
+        spec.index_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            (spec.index_dir / tenants.FOLDER_ID_FILE).write_text(
+                tenants.folder_id(spec.require_path()), encoding="ascii"
+            )
+    return pruned
+
+
+def reconcile(runtime: VaultRuntime) -> None:
+    """:func:`_reconcile` for an open runtime."""
+    if _reconcile(runtime.spec, runtime.indexer):
+        runtime.index_state["ready"] = False
 
 
 def open_store(spec: VaultSpec) -> VectorStore:
@@ -188,6 +240,8 @@ class VaultRegistry:
         self._default = next((spec.slug for spec in specs if spec.is_default), specs[0].slug)
         self._build = build
         self._runtimes: dict[str, VaultRuntime] = {}
+        self._used: dict[str, float] = {}
+        self._empty: dict[str, VaultRuntime] = {}
         self._lock = threading.Lock()
 
     @classmethod
@@ -247,14 +301,88 @@ class VaultRegistry:
                 f"no vault named {slug!r} is registered; registered: {', '.join(self._specs)}",
             ) from None
 
+    def view(self, allowed: Sequence[str], tenant_of: str | None = None) -> VaultView:
+        """The registry as a caller restricted to ``allowed`` sees it.
+
+        With ``tenant_of`` the caller holds a signed tenant token: ``allowed``
+        resolves only to tenant vaults of that parent.
+        """
+        return VaultView(self, allowed) if tenant_of is None else TenantView(self, allowed, tenant_of)
+
+    def sync_children(self, parent: str, specs: Sequence[VaultSpec]) -> tuple[VaultSpec, ...]:
+        """Serve exactly ``specs`` as the tenant vaults of ``parent``; returns the ones dropped."""
+        with self._lock:
+            wanted = {spec.slug: spec for spec in specs}
+            current = {slug: spec for slug, spec in self._specs.items() if spec.parent == parent}
+            dropped = tuple(spec for slug, spec in current.items() if slug not in wanted)
+            served = {slug: spec for slug, spec in self._specs.items() if slug not in current}
+            for slug, spec in wanted.items():
+                if slug in served:
+                    log.warning("%s: tenant folder %r has the name of a served vault; skipped", parent, slug)
+                    continue
+                served[slug] = spec
+            # Replaced whole, so a reader never walks a dict being changed.
+            self._specs = served
+            for spec in dropped:
+                runtime = self._runtimes.pop(spec.slug, None)
+                if runtime is not None:
+                    _close(runtime)
+            return dropped
+
+    def reconcile_children(self, parent: str) -> None:
+        """Bring every open tenant runtime of ``parent`` in line with its folder, without embedding."""
+        with self._lock:
+            for slug, runtime in list(self._runtimes.items()):
+                if runtime.spec.parent != parent:
+                    continue
+                if _folder_changed(runtime.spec):
+                    # Another folder under the same name: reopening drops the whole index.
+                    del self._runtimes[slug]
+                    _close(runtime)
+                else:
+                    reconcile(runtime)
+
+    def empty(self, parent: str, slug: str) -> VaultRuntime:
+        """A vault with nothing in it, under ``slug``: what a tenant without a folder is served.
+
+        All of them share one runtime over one empty directory, so a slug
+        creates nothing on disk.
+        """
+        # Imported here so that commands which never serve a tenant start without it.
+        from knowledge import tenants
+
+        with self._lock:
+            runtime = self._empty.get(parent)
+            if runtime is None:
+                base = self._specs[parent]
+                root = base.index_dir.parent / TENANTS_INDEX_DIR / "_empty" / parent
+                (root / "vault").mkdir(parents=True, exist_ok=True)
+                spec = tenants.child_spec(base, slug, root / "vault")
+                runtime = self._empty[parent] = self._build(replace(spec, index_dir=root / "index"))
+        return replace(runtime, spec=replace(runtime.spec, slug=slug))
+
+    def _close_idle(self, keep: str) -> None:
+        """Close tenant runtimes nothing has asked for in a while; the caller holds ``_lock``."""
+        now = time.monotonic()
+        for slug, runtime in list(self._runtimes.items()):
+            if slug == keep or runtime.spec.parent is None or runtime.refresh_lock.locked():
+                continue
+            if now - self._used.get(slug, now) > TENANT_IDLE_S:
+                del self._runtimes[slug]
+                _close(runtime)
+
     def get(self, slug: str) -> VaultRuntime:
         """The runtime of vault ``slug``, opened on first request."""
         spec = self.spec(slug)
+        if spec.parent is not None and not real_directory(spec.require_path()):
+            return self.empty(spec.parent, slug)
         with self._lock:
             runtime = self._runtimes.get(slug)
             if runtime is None:
                 runtime = self._build(spec)
                 self._runtimes[slug] = runtime
+            self._used[slug] = time.monotonic()
+            self._close_idle(keep=slug)
             return runtime
 
     @property
@@ -279,15 +407,100 @@ class VaultRegistry:
     def close(self) -> None:
         """Close the usage tracker of every opened runtime (writing what it has pending) and close its store."""
         with self._lock:
-            runtimes = list(self._runtimes.values())
+            runtimes = [*self._runtimes.values(), *self._empty.values()]
         for runtime in runtimes:
-            try:
-                runtime.usage.close()
-            except Exception:
-                log.exception("usage: flush on close failed for %s", runtime.spec.slug)
-            close = getattr(runtime.indexer.store, "close", None)
-            if callable(close):
-                close()
+            _close(runtime)
+
+
+class VaultView:
+    """The vaults one caller may see, with the reading interface of :class:`VaultRegistry`.
+
+    A vault outside ``allowed`` answers exactly as one that does not exist, and
+    no answer names it. The default is the server's when it is allowed,
+    otherwise the first allowed slug.
+    """
+
+    def __init__(self, base: VaultRegistry, allowed: Sequence[str]) -> None:
+        self._base = base
+        self._allowed = tuple(allowed)
+
+    def slugs(self) -> tuple[str, ...]:
+        # Read from the registry on every call: the served set may change.
+        return tuple(slug for slug in self._base.slugs() if slug in self._allowed)
+
+    def spec(self, slug: str) -> VaultSpec:
+        visible = self.slugs()
+        if slug not in visible:
+            raise errors.KnowledgeConfigError(
+                errors.E_VAULT_UNKNOWN,
+                f"no vault named {slug!r} is registered; registered: {', '.join(visible)}",
+            )
+        return self._base.spec(slug)
+
+    def get(self, slug: str) -> VaultRuntime:
+        self.spec(slug)
+        return self._base.get(slug)
+
+    @property
+    def default_slug(self) -> str:
+        visible = self.slugs()
+        if self._base.default_slug in visible:
+            return self._base.default_slug
+        first = next((slug for slug in self._allowed if slug in visible), None)
+        if first is None:
+            raise errors.KnowledgeConfigError(errors.E_SCOPE_REQUIRED, "this bearer may see no served vault")
+        return first
+
+    @property
+    def default(self) -> VaultRuntime:
+        return self.get(self.default_slug)
+
+
+class TenantView(VaultView):
+    """What a signed tenant token sees: its one slug, as a tenant vault of ``tenant_of``.
+
+    A slug with no folder, the parent's own slug and the name of any other
+    declared vault all answer as an empty vault.
+    """
+
+    def __init__(self, base: VaultRegistry, allowed: Sequence[str], tenant_of: str) -> None:
+        super().__init__(base, allowed)
+        self._tenant_of = tenant_of
+
+    def _child(self, slug: str) -> VaultSpec | None:
+        if slug not in self._base.slugs():
+            return None
+        spec = self._base.spec(slug)
+        return spec if spec.parent == self._tenant_of else None
+
+    def slugs(self) -> tuple[str, ...]:
+        return self._allowed
+
+    def spec(self, slug: str) -> VaultSpec:
+        if slug not in self._allowed:
+            raise errors.KnowledgeConfigError(
+                errors.E_VAULT_UNKNOWN,
+                f"no vault named {slug!r} is registered; registered: {', '.join(self._allowed)}",
+            )
+        return self._child(slug) or self._base.empty(self._tenant_of, slug).spec
+
+    def get(self, slug: str) -> VaultRuntime:
+        self.spec(slug)
+        return self._base.get(slug) if self._child(slug) else self._base.empty(self._tenant_of, slug)
+
+    @property
+    def default_slug(self) -> str:
+        return self._allowed[0]
+
+
+def _close(runtime: VaultRuntime) -> None:
+    try:
+        runtime.usage.close()
+    except Exception:
+        log.exception("usage: flush on close failed for %s", runtime.spec.slug)
+    close = getattr(runtime.indexer.store, "close", None)
+    if callable(close):
+        close()
 
 
 # ---------------------------------------------------------------------------

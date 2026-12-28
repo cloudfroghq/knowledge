@@ -7,7 +7,7 @@ A dynamic memory base reusable across several projects: an MCP server that expos
 ## Stack
 
 - Python 3.12 (`requires-python = ">=3.12,<3.13"` in `pyproject.toml` and `.python-version` with 3.12 at the root), `uv` as environment manager and lockfile. The distribution is called `cloudfrog-knowledge`; the importable package is still `knowledge`. It is published on PyPI (`cloudfrog-knowledge`), on npm (`@cloudfrog/knowledge`, the wrapper in `npm/`) and as a git tag, with the same version (ADR-050), and it installs two console scripts that are the same `knowledge.cli:main`: `cloudfrog-knowledge` and `knowledge`.
-- MCP server (FastMCP) over HTTP or stdio, in 35 flat modules inside `src/knowledge`:
+- MCP server (FastMCP) over HTTP or stdio, in 37 flat modules inside `src/knowledge`:
   - `server`: the 10 core tools; the extension tools that some served vault declares; `KnowledgeMCP`, the FastMCP subclass that counts every `tools/call` in the default vault without touching the response and answers `E_TOOL_RETIRED` or `E_FEATURE_DISABLED` for a tool the catalog does not list; startup; and the package's only `importlib.import_module`, which loads each extension the first time it is needed.
   - `cli`: subcommands `serve`, `eval`, `vault-lint`, `doctor` (with `--shape`, the size distributions of the default vault), `init`, `migrate-index`, `confluence export`, `memory-bridge sync|promote` and `jira sync`; it imports `server` only inside the subcommands that serve or load an extension, so `--version`, `doctor`, `init` and `vault-lint` never load the MCP SDK.
   - `profiles`: tool profiles: `all`, the usual one, and `legacy`, selected with `serve --profile` or `KNOWLEDGE_PROFILE`; `core` and `ext` are internal.
@@ -26,7 +26,7 @@ A dynamic memory base reusable across several projects: an MCP server that expos
   - `registry`: `VaultRegistry`: one runtime per registered vault, opened only when requested, which composes source, store, embedding provider, usage, memory and judge with its own sidecar, plus the judge's cache and circuit breaker.
   - `graph_targets`: graphify targets via the registry.
   - `extensions`: declarative registry of the extensions that a vault enables with `features`: tools and routes, module as text, credential variables, transports that load it.
-  - `principals`: who each HTTP bearer is and with which scopes, `read` or `admin`, according to `MCP_API_KEY`, `MCP_ADMIN_KEY` or `bearers` in `vaults.yaml`; it compares each token against every entry in constant time.
+  - `principals`: who each HTTP bearer is and with which scopes, `read` or `admin`, according to `MCP_API_KEY`, `MCP_ADMIN_KEY` or `bearers` in `vaults.yaml`; it compares each token against every entry in constant time. An entry with `vaults` sees only those vaults, through the view `registry()` returns in `server` (ADR-051). `tenants` turns the folders of a `tenant_root` into vaults and `tokens` verifies the signed tokens that open them (ADR-052).
   - `flows`: `get_flow` and `compare_flows`, loaded on first use.
   - `repos`: checkout registry, standard library only: what each checkout is comes from `<vault>/Contexts/config.json`; where it is comes from `~/.config/knowledge/<slug>/repos.local.json` or from `KNOWLEDGE_<ROOT>_ROOT`/`KNOWLEDGE_REPO_<ID>`, with `CD_*` as deprecated aliases; it never reads `vaults.yaml`.
   - `contexts`: `init`: locates each vault's roots, decides which checkouts receive a package on this machine (the `apply` list in `repos.local.json`, ADR-049), writes that file and installs the `Contexts/<context>/` packages into the selected checkouts that are present, by link or copy, never writing inside a vault.
@@ -119,7 +119,7 @@ If a tool is ever documented as broken, repairing it is the job of the `repair-m
 
 ## Structure
 
-- `src/knowledge/*.py`: 35 flat modules (no subpackages), in three groups that `.importlinter` enforces without moving them into directories:
+- `src/knowledge/*.py`: 37 flat modules (no subpackages), in three groups that `.importlinter` enforces without moving them into directories:
   - **core** (`errors`, `ports`, `contract`, `settings`, `config`, `graph`, `usage`, `profiles`, `pointers`, `chunker`, `principals`, `extensions`, `embeddings`, `stores`, `vault_source`, `indexer`, `vault_lint`, `rerank`, `registry`): indexing and querying vaults, with no HTTP and no MCP;
   - **ext** (`repos`, `gitsync`, `memory_http`, `memory_bridge`, `review`, `confluence_sync`, `graph_targets`, `webhook`, `flows`, `jira_client`, `jira_sync`, `judges`, `contexts`): optional integrations;
   - **http** (`auth`, `server`, `cli`).

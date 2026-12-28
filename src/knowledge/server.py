@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -30,7 +31,8 @@ from typing import Any, NoReturn
 import frontmatter
 import pydantic_core
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, ContentBlock, Icon, TextContent
+from mcp.server.lowlevel.server import request_ctx
+from mcp.types import CallToolResult, ContentBlock, Icon, TextContent, Tool
 
 from knowledge import (
     contract,
@@ -43,6 +45,7 @@ from knowledge import (
     rerank as _rerank,
     review,
     settings as _settings,
+    tenants,
     usage as _usage,
     vault_lint,
 )
@@ -57,7 +60,7 @@ from knowledge.ports import (
     NullJudge,
     VaultSync,
 )
-from knowledge.registry import VaultRegistry, VaultRuntime
+from knowledge.registry import VaultRegistry, VaultRuntime, VaultView
 from knowledge.stores import SCHEMA_VERSION
 
 log = logging.getLogger(__name__)
@@ -89,6 +92,20 @@ class KnowledgeMCP(FastMCP):
     client that cached an older catalog gets an answer it can act on.
     """
 
+    async def list_tools(self) -> list[Tool]:
+        """The catalog of the caller: a restricted one is not shown what only other vaults turn on."""
+        listed = await super().list_tools()
+        if _allowed_vaults() is None:
+            return listed
+        view = registry()
+        specs = [view.spec(slug) for slug in view.slugs()]
+        return [
+            tool
+            for tool in listed
+            if (extension := contract.TOOL_EXTENSION.get(tool.name)) is None
+            or extensions.declaring(specs, extension)
+        ]
+
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Sequence[ContentBlock] | dict[str, Any]:
         failed = True
         started = time.perf_counter()
@@ -110,7 +127,11 @@ def _refuse_unregistered(name: str) -> None:
     if extension is None:
         return
     s = _settings.current()
-    declared = extensions.declaring(s.vaults, extension)
+    specs: Sequence[_settings.VaultSpec] = s.vaults
+    if _allowed_vaults() is not None:
+        view = registry()
+        specs = [view.spec(slug) for slug in view.slugs()]
+    declared = extensions.declaring(specs, extension)
     if declared:
         transport = s.http.transport.lower().strip() or extensions.STDIO
         raise KnowledgeToolError(
@@ -230,8 +251,8 @@ def _sync_state_for(rt: VaultRuntime) -> Callable[[], dict[str, Any]] | None:
     return lambda: gitsync.sync_state(vault_path)
 
 
-def registry() -> VaultRegistry:
-    """The vaults this process serves, built on first use.
+def _base_registry() -> VaultRegistry:
+    """Every vault this process serves, built on first use.
 
     ``serve()`` installs it from the settings it validated; anything that
     reaches a tool without going through ``serve()`` (the test suite, scripts)
@@ -243,14 +264,94 @@ def registry() -> VaultRegistry:
     return _registry
 
 
+def _allowed_vaults() -> tuple[str, ...] | None:
+    """The slugs the running call may see; ``None`` is every vault.
+
+    The auth middleware leaves them on the Starlette request the MCP SDK hands
+    to the call, read per request (never from a context variable of the
+    middleware, which a session task would keep from its first request). As in
+    :func:`_require_admin`, a direct Python call and stdio are unrestricted,
+    while an HTTP call that carries no answer is refused: a missing value must
+    never read as "every vault".
+    """
+    try:
+        request = request_ctx.get().request
+    except LookupError:
+        return None
+    if request is None:
+        if _settings.current().http.transport.lower().strip() != "http":
+            return None
+    else:
+        state = getattr(request, "state", None)
+        if state is not None and hasattr(state, "knowledge_vaults"):
+            allowed: tuple[str, ...] | None = state.knowledge_vaults
+            return allowed
+    raise KnowledgeToolError(
+        errors.E_SCOPE_REQUIRED, "the HTTP call carries no request to read its vaults from"
+    )
+
+
+def registry() -> VaultRegistry | VaultView:
+    """The vaults the running call may see: the one way a tool reaches a vault."""
+    allowed = _allowed_vaults()
+    base = _base_registry()
+    return base if allowed is None else base.view(allowed, _tenant_of())
+
+
+def _tenant_of() -> str | None:
+    """The parent whose tenant vaults a signed token of the running call opens; ``None`` otherwise."""
+    try:
+        request = request_ctx.get().request
+    except LookupError:
+        return None
+    parent = getattr(getattr(request, "state", None), "knowledge_tenant_of", None)
+    return parent if isinstance(parent, str) else None
+
+
+def _sync_children(reg: VaultRegistry, parent: str, *, remove: bool) -> list[str]:
+    """Serve the tenant folders ``parent`` has on disk now; returns their slugs.
+
+    With ``remove`` the index of a folder that is gone is deleted. A
+    ``tenant_root`` that cannot be read changes nothing.
+    """
+    specs = tenants.discover(reg.spec(parent))
+    if specs is None:
+        return []
+    reg.sync_children(parent, specs)
+    reg.reconcile_children(parent)
+    served = [spec.slug for spec in specs if reg.spec(spec.slug).parent == parent]
+    if remove:
+        # Every index without a folder, including one left while the server was stopped.
+        root = tenants.index_root(reg.spec(parent))
+        for index_dir in root.iterdir() if root.is_dir() else ():
+            if index_dir.name not in served:
+                shutil.rmtree(index_dir, ignore_errors=True)
+    return served
+
+
+def _refresh_children(reg: VaultRegistry, parent: str, *, force: bool = False) -> None:
+    """After a refresh of ``parent``: pick up the folders that changed and index each one."""
+    if reg.spec(parent).tenant_root is None:
+        return
+    for slug in _sync_children(reg, parent, remove=True):
+        try:
+            reg.get(slug).indexer.index(force=force, target="vault")
+        except Exception:
+            log.exception("indexing the tenant vault %s failed", slug)
+
+
 def _registry_for(s: _settings.Settings) -> VaultRegistry:
     """A registry over the vaults ``s`` declares, with git sync, memory reads and judges wired in."""
-    return VaultRegistry.from_settings(
+    reg = VaultRegistry.from_settings(
         s,
         sync_factory=vault_sync_for,
         memory_factory=memory_http.factory(s.memory),
         judge_factory=_judge_factory(s.rerank_operator),
     )
+    for spec in s.vaults:
+        if spec.tenant_root is not None:
+            _sync_children(reg, spec.slug, remove=False)
+    return reg
 
 
 def _judge_factory(operator: _settings.RerankOperator) -> Callable[[_settings.VaultSpec], Judge]:
@@ -318,6 +419,11 @@ def _ensure_indexed(rt: VaultRuntime | None = None) -> VaultRuntime:
             log.info("No existing index found — running initial indexing…")
             stats = rt.indexer.index()
             log.info("Initial indexing done: %s", stats)
+        elif rt.indexer.stale_sources():
+            # Indexed while the rules for which files count were looser: an
+            # incremental run drops what no longer counts before serving.
+            stats = rt.indexer.index()
+            log.info("Index brought up to the current file rules: %s", stats)
         elif rt.indexer.stale_identity():
             # Built under another provider, model or chunk plan: its vectors
             # and chunks cannot answer this configuration, so it is rebuilt
@@ -530,6 +636,8 @@ def _wired(fn: Callable[..., Any], extension: str | None = None) -> tuple[Callab
 
     @functools.wraps(fn)
     async def wired(*args: Any, **kwargs: Any) -> CallToolResult:
+        # A call whose vaults cannot be read fails before the tool body runs.
+        _allowed_vaults()
         if extension is not None:
             _require_feature(fn.__name__, extension, kwargs.get("vault"))
         meta: dict[str, Any] = {}
@@ -2383,13 +2491,31 @@ def _reindex_blocking(force: bool = False, pull: bool = False) -> tuple[dict[str
     from knowledge.webhook import indexing_scope
 
     rt = _vault()
+    reg = _base_registry()
+    if rt.spec.parent is not None:
+        # Only the parent owns the checkout: its refresh and its lock serve the tenant.
+        parent, slug = reg.get(rt.spec.parent), rt.spec.slug
+        with parent.refresh_lock, indexing_scope():
+            outcome = SYNC_SKIPPED_PULL_FALSE
+            if pull:
+                outcome = parent.sync_vault_outcome()
+                _refresh_children(reg, parent.spec.slug)
+                rt = reg.get(slug) if slug in reg.slugs() else reg.empty(parent.spec.slug, slug)
+            stats = dict(rt.indexer.index(force=force, target="vault"))
+        return stats, outcome, _validation(rt)
     # One refresh of a vault at a time: the reindex webhook pulls and indexes
     # the same checkout under this lock. The scope must wrap the pull: that is
     # what bumps the vault mtimes and would otherwise make /health report a
     # stale index for the whole run.
     with rt.refresh_lock, indexing_scope():
         outcome = rt.sync_vault_outcome() if pull else SYNC_SKIPPED_PULL_FALSE
-        stats: dict[str, Any] = dict(rt.indexer.index(force=force, target="vault"))
+        if rt.spec.tenant_root is not None:
+            # Right after the pull and before any indexing, which may fail or take long.
+            _sync_children(reg, rt.spec.slug, remove=True)
+        try:
+            stats: dict[str, Any] = dict(rt.indexer.index(force=force, target="vault"))
+        finally:
+            _refresh_children(reg, rt.spec.slug, force=force)
     return stats, outcome, _validation(rt)
 
 
@@ -2400,7 +2526,7 @@ def _validation(rt: VaultRuntime) -> dict[str, Any] | None:
     are contract. ``vault-lint`` prints the findings themselves.
     """
     try:
-        report = vault_lint.lint(rt.vault_path)
+        report = vault_lint.lint(rt.vault_path, contained=True)
     except Exception:
         log.exception("vault lint failed after reindex — validation omitted")
         return None
@@ -2686,7 +2812,11 @@ def context_pack(
     vault_items = _pack_vault_items(rt, query, include_memories)
     memory_items: list[dict[str, Any]] = []
     degraded: list[dict[str, Any]] = []
-    if include_memories:
+    if include_memories and _allowed_vaults() is not None:
+        # The memory server has its own credential and no notion of this
+        # caller's vaults, so a restricted caller never reaches it.
+        degraded.append({"source": "memory", "code": errors.E_SCOPE_REQUIRED})
+    elif include_memories:
         try:
             memory_items = _pack_memory_items(rt, query)
         except MemoryUnavailable as exc:
@@ -2886,6 +3016,13 @@ def serve(s: _settings.Settings) -> None:
     if not s.output.structured or profile != profiles.DEFAULT_PROFILE:
         register_tools(mcp, structured=s.output.structured, profile=profile)
     register_gated_tools(mcp, s, structured=s.output.structured)
+    if s.issuers and s.http.transport.lower().strip() == "http":
+        from knowledge import tokens
+
+        # A key that cannot verify anything stops the server now, not at the first token.
+        for issuer in s.issuers:
+            for key in issuer.keys:
+                tokens.public_key(key.public_key)
     set_registry(_registry_for(s))
     # Open the default vault now, so a broken sidecar fails at startup.
     default_runtime()
@@ -2943,6 +3080,7 @@ def http_app(app: FastMCP, *, serve_reindex_webhook: bool = True) -> Any:
         vault_root=rt.vault_path,
         state_dir=rt.spec.index_dir,
         sync_state=_sync_state_for(rt),
+        hidden_root=rt.spec.tenant_root,
     )
     if serve_reindex_webhook:
         _load_extension("git-webhook").register_reindex_route(
@@ -2951,16 +3089,67 @@ def http_app(app: FastMCP, *, serve_reindex_webhook: bool = True) -> Any:
             vault_sync=rt.sync_vault,
             branch=rt.spec.git_branch,
             refresh_lock=rt.refresh_lock,
+            vault=rt.spec.slug,
+            after_refresh=_after_refresh(rt.spec),
+            after_pull=_after_pull(rt.spec),
         )
     else:
         log.info(
             "/webhook/reindex is not served: %s declares no repository (repo in vaults.yaml or VAULT_REMOTE)",
             rt.spec.slug,
         )
+    _register_vault_webhooks(app)
 
     asgi = app.streamable_http_app()
     asgi.add_middleware(BearerAuthMiddleware)
     return asgi
+
+
+def _after_refresh(spec: _settings.VaultSpec) -> Callable[[], None] | None:
+    """What a webhook run of ``spec`` does once its vault is indexed; ``None`` without tenant folders."""
+    if spec.tenant_root is None:
+        return None
+    reg = _base_registry()
+    return lambda: _refresh_children(reg, spec.slug)
+
+
+def _after_pull(spec: _settings.VaultSpec) -> Callable[[], None] | None:
+    """What a webhook run of ``spec`` does right after the pull, before any indexing."""
+    if spec.tenant_root is None:
+        return None
+    reg = _base_registry()
+
+    def resync() -> None:
+        _sync_children(reg, spec.slug, remove=True)
+
+    return resync
+
+
+def _register_vault_webhooks(app: FastMCP) -> None:
+    """Serve ``/webhook/reindex/<slug>`` for the git vaults, when one of them sets ``webhook.secret_env``.
+
+    Every git vault is opened here, so a delivery never tells by its timing
+    whether a slug exists.
+    """
+    reg = registry()
+    specs = [reg.spec(slug) for slug in reg.slugs()]
+    repositories = [spec for spec in specs if spec.repo is not None]
+    if not any(spec.webhook_secret_env for spec in repositories):
+        return
+    webhook = _load_extension("git-webhook")
+    hooks = {}
+    for spec in repositories:
+        rt = reg.get(spec.slug)
+        hooks[spec.slug] = webhook.VaultHook(
+            env_name=spec.webhook_secret_env or "",
+            indexer=rt.indexer,
+            vault_sync=rt.sync_vault,
+            branch=spec.git_branch,
+            refresh_lock=rt.refresh_lock,
+            after_refresh=_after_refresh(spec),
+            after_pull=_after_pull(spec),
+        )
+    webhook.register_vault_reindex_route(app, hooks.get)
 
 
 def _run_http(http: _settings.HttpSettings, *, serve_reindex_webhook: bool = True) -> None:

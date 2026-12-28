@@ -110,6 +110,60 @@ bearers:
 
 Over HTTP, an entry whose variable is empty stops startup with `E_SECRET_MISSING`, and two entries with the same token stop it with `E_MANIFEST_INVALID`. Over stdio there are no bearers: they are ignored with `W_BEARERS_IGNORED_STDIO`. `cloudfrog-knowledge doctor` shows the `auth` block (ids, scopes, variable names and whether they are defined, never a value).
 
+### Bearers limited to vaults
+
+`vaults` limits an entry to those slugs in every tool, error and route (ADR-051). Without `vaults`, the entry sees everything.
+
+Because `bearers` replaces `MCP_API_KEY` and `MCP_ADMIN_KEY`, keys your clients already use are declared as entries without `vaults` whose `token_env` is **the same variable**, plus one entry per third party:
+
+| `id` | `token_env` names | `scopes` | `vaults` |
+|---|---|---|---|
+| `owner-read` | `MCP_API_KEY` | `[read]` | (no key) |
+| `owner-admin` | `MCP_ADMIN_KEY` | `[read, admin]` | (no key) |
+| `acme` | a new variable for that party | `[read]` | `[acme]` |
+
+If the instance uses only `MCP_API_KEY`, declare a single entry over it with `scopes: [read, admin]`. A key left out of the list stops authenticating. `doctor` lists the vaults of each entry and warns with `W_BEARER_UNSCOPED` about those that see everything while others are limited.
+
+A third party's vault must not be the default vault, and its `memory.project` and `embeddings.key_env` are pinned in `vaults.yaml`.
+
+**Webhook per vault.** `POST /webhook/reindex` still refreshes the default vault with `MCP_WEBHOOK_SECRET`. For another git vault, declare `webhook.secret_env` in its entry and point its webhook at `/webhook/reindex/<slug>`.
+
+### Moving a single-vault instance to several without losing the index
+
+1. Update the image first without touching the configuration. Look for links in the vault (`fd -t l . <vault>`): those that leave it stop being indexed.
+2. Write `KNOWLEDGE_VAULTS_YAML` with the current vault as `default: true`: the `slug` served today, `repo` and `git.branch` from `VAULT_REMOTE` and `VAULT_BRANCH`, and `path` set to today's clone directory.
+3. In registry mode the index lives in `<KNOWLEDGE_HOME or data_dir>/<slug>` and `KNOWLEDGE_INDEX_DIR` is no longer read. If today's index is elsewhere, copy that directory there before starting.
+4. Declare **every** key in use in `bearers`, as above. New variables have to reach the container.
+5. The deploy key, `MCP_WEBHOOK_SECRET`, the repository webhook, the URL and the clients' keys do not change. Open sessions get 404 and the client initializes again.
+6. Check that `migrate-index` logs `up_to_date` (on `created`, stop: the index path is not the previous one), then `/health` and a search with the usual key.
+7. Add a second, fake vault with its own bearer and check from outside that it cannot list, read or search the first one before adding a real one.
+
+Rollback: remove `KNOWLEDGE_VAULTS_YAML`. An older image rejects `vaults:` in a bearer, so roll both back together.
+
+### Tenant folders and signed tokens
+
+A repository vault can serve each subfolder as a tenant vault, and an issuer can sign short tokens for them (ADR-052):
+
+```yaml
+vaults:
+  - slug: notes
+    path: /data/vaults/notes
+    repo: git@example.com:acme/notes.git
+    default: true
+    tenant_root: Tenants        # Tenants/acme is the vault "acme"
+issuers:
+  - id: saas
+    issuer: acme-saas           # claim iss
+    audience: knowledge         # claim aud
+    tenants_of: notes
+    keys:                       # one or two, chosen by the kid header
+      - kid: k1
+        public_key_env: ISSUER_PUBLIC_K1
+    max_ttl_seconds: 600
+```
+
+The token is an `EdDSA` JWT with `iss`, `aud`, `iat`, `exp` and `vault` (one slug). The public key is PEM; a single-line value may use `\n` for line breaks. To rotate, add the second key, move the signer to it, then remove the first. A new folder is served after the webhook pulls it, without a restart.
+
 ## 6. Threshold gate before the cutover
 
 The image ships no `config.json`. The `get_stale_docs` thresholds (`review.thresholds_days`) come, in this order, from `vault.yaml` at the vault root, from a file pointed to by `KNOWLEDGE_CONFIG_JSON`, or from the built-in values, with `W_REVIEW_THRESHOLDS_FALLBACK` in the startup log.

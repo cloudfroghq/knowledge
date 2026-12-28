@@ -22,22 +22,53 @@ def is_hidden(relative: Path) -> bool:
     return any(part.startswith(".") for part in relative.parts)
 
 
+def stays_inside(path: Path, root: Path) -> bool:
+    """Whether ``path``, symlinks resolved, is still under the already resolved ``root``.
+
+    A link that leaves the vault would index, and serve, another vault's file.
+    """
+    try:
+        return path.resolve().is_relative_to(root)
+    except (OSError, RuntimeError):
+        return False
+
+
+def real_directory(root: Path) -> bool:
+    """Whether ``root`` is still a directory at exactly that path, no link anywhere on the way."""
+    try:
+        return root.is_dir() and root.resolve() == root
+    except (OSError, RuntimeError):
+        return False
+
+
 class DirectoryVaultSource:
     """Every ``*.md`` file under ``root`` outside dot-prefixed segments, in a stable sorted order.
+
+    A file that resolves outside ``root`` is left out.
 
     ``Contexts/<app>/CLAUDE.md`` is a note like any other; nothing under
     ``Contexts/<app>/.claude/`` is.
     """
 
-    def __init__(self, root: Path, *, sync: VaultSync | None = None) -> None:
+    def __init__(self, root: Path, *, sync: VaultSync | None = None, pinned: bool = False) -> None:
         self.root = root
         self._sync = sync
+        #: A tenant folder: it is read only while ``root`` itself is a real directory there.
+        self.pinned = pinned
 
     def __repr__(self) -> str:
         return f"DirectoryVaultSource(root={str(self.root)!r}, sync={self._sync is not None})"
 
     def markdown_files(self) -> list[Path]:
-        return [path for path in sorted(self.root.rglob("*.md")) if not is_hidden(path.relative_to(self.root))]
+        if self.pinned and not real_directory(self.root):
+            return []
+        root = self.root.resolve()
+        # A dangling link or a directory named like a note is not a note.
+        return [
+            path
+            for path in sorted(self.root.rglob("*.md"))
+            if not is_hidden(path.relative_to(self.root)) and stays_inside(path, root) and path.is_file()
+        ]
 
     def sync(self) -> bool:
         """Refresh the directory; ``False`` when there is no refresh or nothing was pulled."""

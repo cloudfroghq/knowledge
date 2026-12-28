@@ -42,14 +42,20 @@ _BEARER_PREFIX = "Bearer "
 
 @dataclass(frozen=True)
 class Principal:
-    """An authenticated caller: an id safe to log and the scopes it holds."""
+    """An authenticated caller: an id safe to log, the scopes it holds and the vaults it may see."""
 
     id: str
     scopes: frozenset[str]
+    #: Allow list of slugs, the first one its fallback default; ``None`` is every vault.
+    vaults: tuple[str, ...] | None = None
 
     def allows(self, scope: str) -> bool:
         """Whether this principal holds ``scope``."""
         return scope in self.scopes
+
+    def sees(self, slug: str) -> bool:
+        """Whether this principal may see the vault ``slug``."""
+        return self.vaults is None or slug in self.vaults
 
 
 @dataclass(frozen=True)
@@ -67,7 +73,8 @@ def _declared(
     """Every principal the settings declare, with its token (empty when unset), by the rules above."""
     if bearers:
         return [
-            (Declared(Principal(b.id, frozenset(b.scopes)), b.token_env, bool(b.token)), b.token) for b in bearers
+            (Declared(Principal(b.id, frozenset(b.scopes), b.vaults), b.token_env, bool(b.token)), b.token)
+            for b in bearers
         ]
     if admin_key:
         return [

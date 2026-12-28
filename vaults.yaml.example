@@ -63,6 +63,9 @@ vaults:
 # POST /webhook/reindex. Each entry names the variable its token lives in.
 # Once bearers is declared, MCP_API_KEY and MCP_ADMIN_KEY are ignored; over
 # stdio the whole block is ignored (W_BEARERS_IGNORED_STDIO).
+# An entry may add `vaults: [slug, ...]` to see only those vaults; without it
+# the entry sees every vault. The first slug is its default when it cannot see
+# the server's (docs/runbooks/serve-multiple-vaults.md).
 #
 # bearers:
 #   - id: ana

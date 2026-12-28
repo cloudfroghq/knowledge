@@ -50,6 +50,7 @@ from knowledge.errors import (
     E_MEMORY_PROJECT_MISSING,
     E_ROOT_UNKNOWN,
     E_WRITE_FENCED,
+    W_BEARER_UNSCOPED,
     W_BEARERS_IGNORED_STDIO,
     W_CONTEXTS_CHECKOUT_UNVERIFIED,
     W_CONTEXTS_INIT_PENDING,
@@ -551,6 +552,11 @@ def _auth_report(loaded: settings.Settings) -> tuple[dict[str, Any], list[dict[s
         warnings.append(
             f"{W_BEARERS_IGNORED_STDIO}: bearers apply only to MCP_TRANSPORT=http; over stdio no bearer is checked"
         )
+    unscoped = [row.principal.id for row in rows if row.principal.vaults is None]
+    if unscoped and len(unscoped) < len(rows):
+        warnings.append(
+            f"{W_BEARER_UNSCOPED}: {', '.join(unscoped)} see every vault while other bearers are limited by vaults"
+        )
     active = [row for row in rows if row.token_set]
     block = {
         "transport": transport,
@@ -565,6 +571,7 @@ def _auth_report(loaded: settings.Settings) -> tuple[dict[str, Any], list[dict[s
                 "token_env": row.token_env,
                 # Presence only: the value never leaves this function.
                 "token_set": row.token_set,
+                **({} if row.principal.vaults is None else {"vaults": list(row.principal.vaults)}),
             }
             for row in rows
         ],
